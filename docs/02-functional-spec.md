@@ -113,7 +113,12 @@ Built-in adapters/presets shipped in v1: OLX (olx.ua), Prom.ua, Bigl.ua, Hotline
 - FR-UI-001 Languages from v1: **Russian, Ukrainian, English**; switcher in header; choice saved per user; all strings via i18n files (no hard-coded text).
 - FR-UI-002 Light and dark theme, saved per user.
 - FR-UI-003 Main screen: search bar + template picker on top; left panel with site checkboxes/groups and filters; main area = results table grouped by product model.
+  - The table lists every matching row and the page scrolls. Each product group has a header: normalised name, CPU / RAM / storage, and the new and used price ranges in UAH. Listings with no group sit in a final section.
+  - `GET /api/searches/:id` includes `query`, `filters` and `siteIds`. Opening `/?rerun=<id>` loads that search. After a template run the UI navigates there.
+  - Each site checkbox shows `health` from `GET /api/me/sites`: `green`, `yellow`, `red`, `paused` or `unknown`. An active pause wins over the last probe. Selection rules are unchanged (FR-SITE-011).
 - FR-UI-004 Dense, Excel-like table: sortable/filterable columns, column chooser, row badges (visited, duplicate, deal, bought before, price drop), thumbnails on hover.
+  - Sort: price ascending (UAH), discount versus the group's minimum new price, days listed (longest first). The discount is shown whenever a new-price range exists, including when the deal score is "insufficient data".
+  - Row filters: hide visited, hide rejected, hide duplicates, plus the text filter. A mark or visit updates the row immediately.
 - FR-UI-005 Keyboard shortcuts: V visited, I interesting, R reject, B bought, Enter open link, Ctrl+Click open in browser, / focus search.
-- FR-UI-006 Compare drawer: select rows -> side-by-side comparison (FR-CMP-003).
+- FR-UI-006 Compare drawer: select rows -> side-by-side comparison (FR-CMP-003). A checkbox on the row selects it; Ctrl+click toggles the same selection. The card lists spec fields (brand, model, CPU, RAM, storage, GPU, screen).
 - FR-UI-007 Responsive enough for a tablet browser on the LAN.
