@@ -237,7 +237,8 @@ export const SITE_CATALOG: CatalogSite[] = [
     pollIntervalMinutes: 30,
     maxConcurrency: 1,
     minDelayMs: 800,
-    useBrowser: false,
+    // Cloudflare Turnstile. The worker opens it in stable Chrome, not headless Chromium (FR-REL-004).
+    useBrowser: true,
     supportedFilters: [],
     unsupportedFilters: ['price_min', 'price_max', 'condition', 'city'],
     defaultCondition: 'new',
