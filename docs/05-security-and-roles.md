@@ -18,10 +18,12 @@ Everything below still requires a signed-in, active account.
 | Visits and marks | Whole team |
 | Purchases | Whole team can view; only the buyer or an admin can edit |
 | Notes | Shared notes: whole team. Private notes: only their author |
+| Saved folders and their links (FR-SAVE) | Only their owner (admins cannot read them either); removed when the user is deleted (ADR-0007) |
 | Settings, backups, users, sites, constructor, health | Admins only |
 
 Search ids are random UUIDs and every request needs a session, so nothing leaves the team.
 Opening another user's search by id is **not** an IDOR bug; do not add an owner check.
+Saved folders are the exception: every `/api/folders` route checks the owner and answers `404 not_found` for anyone else's folder.
 
 ## Network hardening
 

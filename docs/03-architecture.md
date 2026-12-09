@@ -3,7 +3,7 @@
 ## Deployment targets
 1. **Docker**: `docker compose up` starts `api`, `web`, `postgres`, `worker`.
 2. **Web**: browser client served by the server, reachable on the LAN.
-3. **Windows native**: thin desktop client (proposed: Tauri) wrapping the same web UI and connecting to the Docker server on the LAN. No local database, no offline mode (ADR-0003). Adds: native window, tray, OS notifications, embedded browser for the site constructor, "Open in browser" action.
+3. **Windows native**: thin desktop client (proposed: Tauri) wrapping the same web UI and connecting to the Docker server on the LAN. No local database, no offline mode (ADR-0003). Adds: native window, tray, OS notifications, embedded browser for the site constructor, "Open in browser" action (`open_external` command, FR-UI-008: listing links open in the system default browser).
 
 ## Components
 - **API server** — REST/JSON, auth, business logic.

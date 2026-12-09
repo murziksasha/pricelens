@@ -11,7 +11,7 @@
 - `product_listings` (product_id, listing_id, match_score, manual)
 - `search_results` (search_id, listing_id, rank)
 - `visits` (user_id nullable with ON DELETE SET NULL, listing_id, visited_at)
-- `listing_marks` (user_id, listing_id, status, note, tags)
+- `listing_marks` (listing_id, status, tags, updated_by, updated_at) — one shared mark per listing (FR-VIS-005); bulk marks (FR-VIS-007) upsert it per listing
 - `duplicates` (listing_id, original_listing_id, reason)
 - `settings` (key, value jsonb), `audit_log`
 - `user_site_selection` (user_id, site_id, selected) — last checkbox state
@@ -33,5 +33,7 @@
 - `telegram_codes` (user_id, code, expires_at)
 - `heal_proposals` (site_id, field, diff, status)
 - `browser_shots` (url, status, image_base64, boxes)
+- `saved_folders` (id, user_id ON DELETE CASCADE, name, created_at, updated_at; unique (user_id, name)) — private per-user folders (FR-SAVE, ADR-0007)
+- `saved_links` (id, folder_id ON DELETE CASCADE, listing_id nullable ON DELETE SET NULL, url, snapshot jsonb {title, price, currency, site, url, imageUrl}, added_at; unique (folder_id, url)) — a listing saved into a folder
 - `users` also stores `language` (default `en`) and `theme` (`light` | `dark` | `system`)
 - `sites.key` is the stable adapter id. Physical column names are snake_case.
