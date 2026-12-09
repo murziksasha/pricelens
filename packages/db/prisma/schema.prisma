@@ -42,6 +42,7 @@ model User {
   selections    UserSiteSelection[]
   telegram      TelegramLink?
   telegramCode  TelegramCode?
+  folders       SavedFolder[]
 
   @@map("users")
 }
@@ -284,6 +285,7 @@ model Listing {
   grouped   ProductListing?
   purchases Purchase[]
   purchaseItems PurchaseItem[]
+  savedLinks    SavedLink[]
 
   @@index([siteId, externalId])
   @@index([title])
@@ -537,4 +539,34 @@ model ExchangeRate {
   @@unique([currency, date, source])
   @@index([currency, date])
   @@map("exchange_rates")
+}
+
+/// FR-SAVE-001..006: a user's private folder of saved listings (ADR-0007). Removed with the user.
+model SavedFolder {
+  id        String      @id @default(uuid()) @db.Uuid
+  userId    String      @map("user_id") @db.Uuid
+  name      String
+  createdAt DateTime    @default(now()) @map("created_at")
+  updatedAt DateTime    @updatedAt @map("updated_at")
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  links     SavedLink[]
+
+  @@unique([userId, name])
+  @@map("saved_folders")
+}
+
+/// A listing saved into a folder. The snapshot keeps title/price/site/URL/photo even if the listing row is removed.
+model SavedLink {
+  id        String      @id @default(uuid()) @db.Uuid
+  folderId  String      @map("folder_id") @db.Uuid
+  listingId String?     @map("listing_id") @db.Uuid
+  url       String
+  snapshot  Json
+  addedAt   DateTime    @default(now()) @map("added_at")
+  folder    SavedFolder @relation(fields: [folderId], references: [id], onDelete: Cascade)
+  listing   Listing?    @relation(fields: [listingId], references: [id], onDelete: SetNull)
+
+  @@unique([folderId, url])
+  @@index([listingId])
+  @@map("saved_links")
 }

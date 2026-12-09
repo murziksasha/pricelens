@@ -190,3 +190,29 @@ export const groupSplitSchema = z.object({
   listingIds: z.array(z.string().uuid()).min(1),
   name: z.string().min(1).max(200).optional(),
 });
+
+/** FR-VIS-007: one mark applied to many selected listings. Bought is not accepted here (FR-BUY-007 uses a purchase). */
+export const bulkMarkSchema = z.object({
+  listingIds: z.array(z.string().uuid()).min(1).max(500),
+  status: z.enum(['interesting', 'rejected', 'contacted']),
+});
+
+/** FR-VIS-007: record a visit on many selected listings at once. */
+export const bulkVisitSchema = z.object({
+  listingIds: z.array(z.string().uuid()).min(1).max(500),
+});
+
+/** FR-SAVE-002: folder name, trimmed; unique per user. */
+export const folderSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+});
+
+/** FR-SAVE-003: save one or many listings into a folder. */
+export const folderLinksSchema = z.object({
+  listingIds: z.array(z.string().uuid()).min(1).max(500),
+});
+
+/** FR-SAVE-005: remove saved links from a folder. */
+export const folderUnlinkSchema = z.object({
+  linkIds: z.array(z.string().uuid()).min(1).max(500),
+});

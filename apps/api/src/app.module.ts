@@ -5,6 +5,7 @@ import { PrismaService } from './prisma.service';
 import { AdminController } from './controllers/admin.controller';
 import { AuthController } from './controllers/auth.controller';
 import { CatalogController } from './controllers/catalog.controller';
+import { FolderController } from './controllers/folder.controller';
 import { HealthController } from './controllers/health.controller';
 import { ListingController } from './controllers/listing.controller';
 import { NotificationController } from './controllers/notification.controller';
@@ -23,6 +24,7 @@ import { UsersController } from './controllers/users.controller';
     CatalogController,
     SearchController,
     ListingController,
+    FolderController,
     PurchaseController,
     TemplateController,
     NotificationController,

@@ -15,7 +15,7 @@ const url = process.env.DATABASE_URL || 'postgresql://pricelens:pricelens@127.0.
 async function reset(prisma: PrismaClient) {
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE
-      browser_shots, heal_proposals, audit_log, telegram_codes, telegram_links,
+      saved_links, saved_folders, browser_shots, heal_proposals, audit_log, telegram_codes, telegram_links,
       notifications, purchases, duplicates, listing_notes, listing_marks, visits,
       search_results, product_listings, products, listing_prices, listings,
       schedule_runs, template_schedules, search_templates, search_cache, search_site_runs,
@@ -284,6 +284,63 @@ describe.skipIf(!run)('API integration', () => {
     const link = await prisma.searchResult.findFirstOrThrow({ where: { listingId: listing.id } });
     const rows = await request(app.getHttpServer()).get(`/api/searches/${link.searchId}`).set('authorization', `Bearer ${viewer.body.token}`);
     expect(rows.body.rows.some((row: { visited: { login: string } | null }) => row.visited?.login === 'admin')).toBe(true);
+  });
+
+  it('bulk marks the selection and keeps saved folders private per user (FR-VIS-007, FR-SAVE)', async () => {
+    resetLoginLimits();
+    const server = app.getHttpServer();
+    const admin = await request(server).post('/api/auth/login').send({ login: 'admin', password: 'test-password-123' });
+    const auth = { authorization: `Bearer ${admin.body.token}` };
+    await request(server).post('/api/users').set(auth).send({ login: 'saver', password: 'saver-pass-1', role: 'user' });
+    const saver = await request(server).post('/api/auth/login').send({ login: 'saver', password: 'saver-pass-1' });
+    const other = { authorization: `Bearer ${saver.body.token}` };
+    const site = await prisma.site.findFirstOrThrow();
+    const [one, two] = await Promise.all(
+      ['bulk-1', 'bulk-2'].map((key) =>
+        prisma.listing.create({ data: { siteId: site.id, url: `https://example.test/${key}`, title: key, price: 100, currency: 'UAH' } }),
+      ),
+    );
+    const ids = [one!.id, two!.id];
+
+    const visits = await request(server).post('/api/listings/bulk-visit').set(auth).send({ listingIds: ids });
+    expect(visits.status).toBe(201);
+    expect(visits.body).toEqual({ updated: 2 });
+    const marked = await request(server).post('/api/listings/bulk-mark').set(auth).send({ listingIds: ids, status: 'rejected' });
+    expect(marked.body).toEqual({ updated: 2 });
+    expect(await prisma.listingMark.count({ where: { listingId: { in: ids }, status: 'rejected' } })).toBe(2);
+    const bought = await request(server).post('/api/listings/bulk-mark').set(auth).send({ listingIds: ids, status: 'bought' });
+    expect(bought.status).toBe(400);
+    expect(bought.body.error).toBe('validation_error');
+
+    const folder = await request(server).post('/api/folders').set(auth).send({ name: '  Laptops  ' });
+    expect(folder.status).toBe(201);
+    expect(folder.body.name).toBe('Laptops');
+    const dup = await request(server).post('/api/folders').set(auth).send({ name: 'laptops' });
+    expect(dup.status).toBe(409);
+    expect(dup.body.error).toBe('folder_name_taken');
+    const added = await request(server).post(`/api/folders/${folder.body.id}/links`).set(auth).send({ listingIds: ids });
+    expect(added.body).toEqual({ added: 2, skipped: 0 });
+    const view = await request(server).get(`/api/folders/${folder.body.id}`).set(auth);
+    expect(view.body.links).toHaveLength(2);
+    expect(view.body.links[0].snapshot).toMatchObject({ currency: 'UAH', site: site.name });
+
+    const peek = await request(server).get(`/api/folders/${folder.body.id}`).set(other);
+    expect(peek.status).toBe(404);
+    expect(peek.body.error).toBe('not_found');
+    expect((await request(server).get('/api/folders').set(other)).body).toEqual([]);
+    expect((await request(server).get('/api/folders/not-a-uuid').set(auth)).status).toBe(404);
+    expect((await request(server).get('/api/folders')).status).toBe(401);
+
+    const renamed = await request(server).patch(`/api/folders/${folder.body.id}`).set(auth).send({ name: 'Buy list' });
+    expect(renamed.body.name).toBe('Buy list');
+    const removed = await request(server)
+      .post(`/api/folders/${folder.body.id}/links/remove`)
+      .set(auth)
+      .send({ linkIds: [view.body.links[0].id] });
+    expect(removed.body).toEqual({ removed: 1 });
+    expect((await request(server).delete(`/api/folders/${folder.body.id}`).set(other)).status).toBe(404);
+    expect((await request(server).delete(`/api/folders/${folder.body.id}`).set(auth)).status).toBe(200);
+    expect(await prisma.listing.count({ where: { id: { in: ids } } })).toBe(2);
   });
 
   it('enqueues a health run and returns current run status', async () => {
