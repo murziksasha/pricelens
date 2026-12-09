@@ -72,6 +72,11 @@ table.grid { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.grid th, table.grid td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; white-space: nowrap; }
 table.grid tr.dim { opacity: 0.55; background: var(--row-dim); }
 table.grid tr.selected { outline: 1px solid var(--accent); }
+table.grid tr.picked { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+table.grid .pick { width: 24px; text-align: center; }
+a.title-link { color: inherit; text-decoration: underline; text-decoration-color: var(--line); cursor: pointer; }
+a.title-link:hover, a.title-link:focus-visible { color: var(--accent); text-decoration-color: currentColor; }
+.bulk-bar { flex-wrap: wrap; gap: 6px; }
 .badge { display: inline-block; border-radius: 999px; padding: 0 6px; font-size: 11px; border: 1px solid var(--line); }
 .badge.deal { color: var(--deal); }
 .badge.warn { color: var(--warn); }

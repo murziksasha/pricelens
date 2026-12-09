@@ -1,11 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api } from '../lib/api';
+import { useOutletContext } from 'react-router-dom';
+import type { Me } from '../App';
+import { api, ApiError } from '../lib/api';
+import { inDesktopApp, openExternal } from '../lib/open';
+import { allSelected, planBulkPurchase, selectAll, toggleId } from '../lib/selection';
 import { usePrefs } from '../lib/i18n';
 import { ProgressBar } from '../components/ProgressBar';
 import { PriceHistory } from '../components/PriceHistory';
 
 interface SiteRow { id: string; name: string; selected: boolean; enabled: boolean }
 interface GroupRow { id: string; name: string; siteIds: string[] }
+interface FolderRow { id: string; name: string; count: number }
+type BulkStatus = 'interesting' | 'rejected' | 'contacted';
 interface ResultRow {
   listingId: string;
   title: string;
@@ -45,6 +51,7 @@ const COLUMNS = ['title', 'price', 'site', 'location', 'condition', 'deal'] as c
 
 export function SearchPage() {
   const { t } = usePrefs();
+  const { me } = useOutletContext<{ me: Me }>();
   const [sites, setSites] = useState<SiteRow[]>([]);
   const [groups, setGroups] = useState<GroupRow[]>([]);
   const [query, setQuery] = useState('');
@@ -67,6 +74,14 @@ export function SearchPage() {
   const [savingPurchase, setSavingPurchase] = useState(false);
   const [recentPurchases, setRecentPurchases] = useState<Array<{ id: string; purchasedAt: string; items: Array<{ title: string }> }>>([]);
   const [addTo, setAddTo] = useState('');
+  const [bulkMsg, setBulkMsg] = useState('');
+  const [bulkBuy, setBulkBuy] = useState<ResultRow[] | null>(null);
+  const [savingBulk, setSavingBulk] = useState(false);
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [folders, setFolders] = useState<FolderRow[]>([]);
+  const [targetFolder, setTargetFolder] = useState('');
+  const [newFolder, setNewFolder] = useState('');
+  const [saveError, setSaveError] = useState('');
 
   useEffect(() => {
     if (!buy) return;
@@ -91,6 +106,95 @@ export function SearchPage() {
     });
   }, [rows, hideVisited, filter]);
 
+  const visibleIds = useMemo(() => visible.map((row) => row.listingId), [visible]);
+  // Bulk actions act on selected rows of the current results (FR-VIS-007).
+  const pickedRows = useMemo(() => rows.filter((row) => picked.includes(row.listingId)), [rows, picked]);
+
+  function patchRows(ids: string[], patch: Partial<ResultRow>) {
+    setRows((current) => current.map((row) => (ids.includes(row.listingId) ? { ...row, ...patch } : row)));
+  }
+
+  function visitedNow() {
+    return { login: me?.login ?? null, visitedAt: new Date().toISOString() };
+  }
+
+  /** FR-VIS-001: opening a listing through the app records a visit. */
+  function recordVisit(row: ResultRow) {
+    patchRows([row.listingId], { visited: visitedNow() });
+    void api(`/api/listings/${row.listingId}/visit`, { method: 'POST' }).catch(() => undefined);
+  }
+
+  /** FR-UI-008: Enter on the current row; also used for links outside the table. */
+  function openRow(row: ResultRow) {
+    recordVisit(row);
+    void openExternal(row.url);
+  }
+
+  async function markOne(row: ResultRow, status: BulkStatus) {
+    await api(`/api/listings/${row.listingId}/mark`, { method: 'POST', body: JSON.stringify({ status }) });
+    patchRows([row.listingId], { mark: status });
+  }
+
+  async function bulkVisit() {
+    const ids = pickedRows.map((row) => row.listingId);
+    if (ids.length === 0) return;
+    await api('/api/listings/bulk-visit', { method: 'POST', body: JSON.stringify({ listingIds: ids }) });
+    patchRows(ids, { visited: visitedNow() });
+    setBulkMsg(t('bulk.done', { count: ids.length }));
+  }
+
+  async function bulkMark(status: BulkStatus) {
+    const ids = pickedRows.map((row) => row.listingId);
+    if (ids.length === 0) return;
+    await api('/api/listings/bulk-mark', { method: 'POST', body: JSON.stringify({ listingIds: ids, status }) });
+    patchRows(ids, { mark: status });
+    setBulkMsg(t('bulk.done', { count: ids.length }));
+  }
+
+  /** FR-BUY-007: bought for a selection opens one simplified purchase form. */
+  function startBulkBuy() {
+    const plan = planBulkPurchase(pickedRows);
+    if (!plan.ok) {
+      setBulkMsg(t(`bulk.error.${plan.error}`));
+      return;
+    }
+    setBulkBuy(pickedRows);
+  }
+
+  async function openSave() {
+    setSaveError('');
+    setNewFolder('');
+    const list = await api<FolderRow[]>('/api/folders');
+    setFolders(list);
+    setTargetFolder(list[0]?.id ?? '');
+    setSaveOpen(true);
+  }
+
+  /** FR-SAVE-003: save the selection into an existing or a new folder. */
+  async function saveToFolder() {
+    const ids = pickedRows.map((row) => row.listingId);
+    if (ids.length === 0) return;
+    setSaveError('');
+    try {
+      let folderId = targetFolder;
+      if (!folderId) {
+        if (!newFolder.trim()) {
+          setSaveError(t('saved.nameRequired'));
+          return;
+        }
+        folderId = (await api<FolderRow>('/api/folders', { method: 'POST', body: JSON.stringify({ name: newFolder.trim() }) })).id;
+      }
+      const result = await api<{ added: number; skipped: number }>(`/api/folders/${folderId}/links`, {
+        method: 'POST',
+        body: JSON.stringify({ listingIds: ids }),
+      });
+      setSaveOpen(false);
+      setBulkMsg(t('saved.added', { added: result.added, skipped: result.skipped }));
+    } catch (error) {
+      setSaveError(error instanceof ApiError && error.code === 'folder_name_taken' ? t('saved.nameTaken') : t('common.error'));
+    }
+  }
+
   function toggle(id: string) {
     setSites((current) => current.map((site) => (site.id === id ? { ...site, selected: !site.selected } : site)));
   }
@@ -101,6 +205,8 @@ export function SearchPage() {
     setSearching(true);
     setFailed(false);
     setRuns([]);
+    setPicked([]);
+    setBulkMsg('');
     try {
       const created = await api<{ id: string }>('/api/searches', {
         method: 'POST',
@@ -132,28 +238,48 @@ export function SearchPage() {
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       const target = event.target as HTMLElement;
-      if (event.key === '/' && target.tagName !== 'INPUT' && target.tagName !== 'TEXTAREA') {
+      const tag = target.tagName;
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if (event.key === '/' && !typing) {
         event.preventDefault();
         document.getElementById('q')?.focus();
         return;
       }
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+      // FR-UI-005: shortcuts never fire while typing, with a drawer form open, or with Ctrl/Cmd/Alt (keeps Ctrl+R etc.).
+      if (typing || buy || bulkBuy || saveOpen) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === 'Escape') {
+        setPicked([]);
+        return;
+      }
       const row = visible[cursor];
       if (!row) return;
-      if (event.key === 'ArrowDown') setCursor((value) => Math.min(visible.length - 1, value + 1));
-      if (event.key === 'ArrowUp') setCursor((value) => Math.max(0, value - 1));
-      if (event.key.toLowerCase() === 'v') api(`/api/listings/${row.listingId}/visit`, { method: 'POST' });
-      if (event.key.toLowerCase() === 'i') api(`/api/listings/${row.listingId}/mark`, { method: 'POST', body: JSON.stringify({ status: 'interesting' }) });
-      if (event.key.toLowerCase() === 'r') api(`/api/listings/${row.listingId}/mark`, { method: 'POST', body: JSON.stringify({ status: 'rejected' }) });
-      if (event.key.toLowerCase() === 'b') setBuy(row);
-      if (event.key === 'Enter') {
-        api(`/api/listings/${row.listingId}/visit`, { method: 'POST' });
-        window.open(row.url, '_blank', 'noopener');
+      const key = event.key.toLowerCase();
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setCursor((value) => Math.min(visible.length - 1, value + 1));
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setCursor((value) => Math.max(0, value - 1));
+      }
+      if (key === 'v') recordVisit(row);
+      if (key === 'i') void markOne(row, 'interesting');
+      if (key === 'r') void markOne(row, 'rejected');
+      if (key === 'b') setBuy(row);
+      if (event.key === ' ' && tag !== 'BUTTON' && tag !== 'A') {
+        event.preventDefault();
+        setPicked((current) => toggleId(current, row.listingId));
+      }
+      // A focused link or button handles Enter itself (the search button would re-run the search).
+      if (event.key === 'Enter' && tag !== 'A' && tag !== 'BUTTON') {
+        event.preventDefault();
+        openRow(row);
       }
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cursor, visible]);
+  }, [cursor, visible, buy, bulkBuy, saveOpen, me]);
 
   const start = Math.max(0, cursor - 20);
   const windowRows = visible.slice(start, start + 60);
@@ -240,10 +366,33 @@ export function SearchPage() {
             </label>
           ))}
         </div>
-        <div className="table-wrap">
+        <div className="row bulk-bar" data-testid="bulk-bar">
+          <button type="button" data-testid="select-all" onClick={() => setPicked((current) => selectAll(current, visibleIds))}>{t('bulk.selectAll')}</button>
+          <button type="button" data-testid="clear-selection" disabled={picked.length === 0} onClick={() => setPicked([])}>{t('bulk.clear')}</button>
+          <span className="muted">{t('bulk.selected', { count: pickedRows.length })}</span>
+          <button type="button" data-testid="bulk-visited" disabled={pickedRows.length === 0} onClick={() => void bulkVisit()}>{t('bulk.visited')}</button>
+          <button type="button" data-testid="bulk-interesting" disabled={pickedRows.length === 0} onClick={() => void bulkMark('interesting')}>{t('marks.interesting')}</button>
+          <button type="button" data-testid="bulk-rejected" disabled={pickedRows.length === 0} onClick={() => void bulkMark('rejected')}>{t('marks.rejected')}</button>
+          <button type="button" data-testid="bulk-bought" disabled={pickedRows.length === 0} onClick={startBulkBuy}>{t('marks.bought')}</button>
+          <button type="button" data-testid="bulk-save" disabled={pickedRows.length === 0} onClick={() => void openSave()}>{t('saved.saveTo')}</button>
+          {bulkMsg && <span className="muted">{bulkMsg}</span>}
+        </div>
+        <div className="table-wrap" tabIndex={0} data-testid="results">
           <table className="grid">
             <thead>
               <tr>
+                <th className="pick">
+                  <input
+                    type="checkbox"
+                    aria-label={t('bulk.selectAll')}
+                    checked={allSelected(picked, visibleIds)}
+                    onChange={() =>
+                      setPicked((current) =>
+                        allSelected(current, visibleIds) ? current.filter((id) => !visibleIds.includes(id)) : selectAll(current, visibleIds),
+                      )
+                    }
+                  />
+                </th>
                 {cols.includes('title') && <th>{t('results.title')}</th>}
                 {cols.includes('price') && <th>{t('results.price')}</th>}
                 {cols.includes('site') && <th>{t('results.site')}</th>}
@@ -258,17 +407,51 @@ export function SearchPage() {
                 return (
                   <tr
                     key={row.listingId}
-                    className={`${row.visited ? 'dim' : ''} ${absolute === cursor ? 'selected' : ''}`}
+                    className={`${row.visited ? 'dim' : ''} ${absolute === cursor ? 'selected' : ''} ${picked.includes(row.listingId) ? 'picked' : ''}`}
                     onClick={(event) => {
                       setCursor(absolute);
-                      if (event.ctrlKey || event.metaKey) {
-                        setPicked((current) => current.includes(row.listingId) ? current.filter((id) => id !== row.listingId) : [...current, row.listingId]);
+                      const el = event.target as HTMLElement;
+                      // Keep keyboard focus on the table so Enter / V / I / R / B act on this row (FR-UI-005).
+                      if (!el.closest('a, input, button, select, label')) {
+                        (event.currentTarget.closest('.table-wrap') as HTMLElement | null)?.focus({ preventScroll: true });
+                        // FR-UI-006: Ctrl/Cmd+click on the row (not on the title link) toggles selection.
+                        if (event.ctrlKey || event.metaKey) setPicked((current) => toggleId(current, row.listingId));
                       }
                     }}
                   >
+                    <td className="pick">
+                      <input
+                        type="checkbox"
+                        data-testid={`pick-${row.listingId}`}
+                        aria-label={t('bulk.selectRow')}
+                        checked={picked.includes(row.listingId)}
+                        onChange={() => setPicked((current) => toggleId(current, row.listingId))}
+                      />
+                    </td>
                     {cols.includes('title') && (
                       <td>
-                        {row.imageUrl && <img className="thumb" alt="" src={row.imageUrl} />} {row.title}
+                        {row.imageUrl && <img className="thumb" alt="" src={row.imageUrl} />}{' '}
+                        <a
+                          className="title-link"
+                          data-testid={`open-${row.listingId}`}
+                          href={row.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(event) => {
+                            // FR-UI-008: plain click / Ctrl+click / middle click use the browser's own new-tab handling.
+                            recordVisit(row);
+                            if (inDesktopApp()) {
+                              event.preventDefault();
+                              void openExternal(row.url);
+                            }
+                          }}
+                          onAuxClick={(event) => {
+                            if (event.button === 1) recordVisit(row);
+                          }}
+                        >
+                          {row.title}
+                        </a>
+                        {row.mark && <span className={`badge mark-${row.mark}`}>{t(`marks.${row.mark}`)}</span>}
                         {row.visited && <span className="badge">{t('results.openedBy', { user: row.visited.login || t('users.deletedAccount'), date: row.visited.visitedAt.slice(0, 10) })}</span>}
                         {row.duplicateOf && <span className="badge">{t('results.duplicate')}</span>}
                         {row.defects?.map((tag) => <span key={tag} className="badge bad">{t(`results.defect.${tag}`)}</span>)}
@@ -343,7 +526,20 @@ export function SearchPage() {
                 <span>{row.seller}</span>
                 <span>{row.condition}</span>
                 <span>{row.specs ? JSON.stringify(row.specs) : ''}</span>
-                <a href={row.url} target="_blank" rel="noreferrer">{t('compare.link')}</a>
+                <a
+                  href={row.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => {
+                    recordVisit(row);
+                    if (inDesktopApp()) {
+                      event.preventDefault();
+                      void openExternal(row.url);
+                    }
+                  }}
+                >
+                  {t('compare.link')}
+                </a>
               </article>
             ))}
           </div>
@@ -369,6 +565,7 @@ export function SearchPage() {
               if (note) {
                 await api(`/api/listings/${buy.listingId}/notes`, { method: 'POST', body: JSON.stringify({ body: note, shared: false }) });
               }
+              patchRows([buy.listingId], { mark: 'bought' });
               setBuy(null);
             } finally {
               setSavingPurchase(false);
@@ -395,6 +592,94 @@ export function SearchPage() {
             <button type="button" onClick={() => setBuy(null)}>{t('common.cancel')}</button>
           </div>
           {savingPurchase && <ProgressBar />}
+        </form>
+      )}
+      {bulkBuy && (
+        <form
+          className="drawer stack"
+          data-testid="bulk-buy"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            const plan = planBulkPurchase(bulkBuy);
+            if (!plan.ok) return;
+            setSavingBulk(true);
+            try {
+              const items = plan.items.map((item) => ({
+                listingId: item.listingId,
+                qty: Number(data.get(`qty-${item.listingId}`) || 1),
+                unitPrice: Number(data.get(`price-${item.listingId}`) ?? item.unitPrice),
+              }));
+              await api('/api/purchases', {
+                method: 'POST',
+                body: JSON.stringify({ items, currency: plan.currency, note: String(data.get('note') || '') || undefined }),
+              });
+              patchRows(items.map((item) => item.listingId), { mark: 'bought' });
+              setBulkMsg(t('bulk.done', { count: items.length }));
+              setBulkBuy(null);
+            } finally {
+              setSavingBulk(false);
+            }
+          }}
+        >
+          <strong>{t('bulk.buyTitle', { count: bulkBuy.length })}</strong>
+          <p className="muted">{t('bulk.buyHint')}</p>
+          <table className="grid">
+            <thead>
+              <tr>
+                <th>{t('results.title')}</th>
+                <th>{t('purchase.unitPrice')}</th>
+                <th>{t('common.quantity')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {bulkBuy.map((row) => (
+                <tr key={row.listingId}>
+                  <td>{row.title}</td>
+                  <td><input name={`price-${row.listingId}`} defaultValue={row.price} /></td>
+                  <td><input name={`qty-${row.listingId}`} defaultValue={1} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <label className="field">{t('common.note')}<input name="note" /></label>
+          <div className="row">
+            <button className="primary" type="submit" disabled={savingBulk}>{t('common.save')}</button>
+            <button type="button" onClick={() => setBulkBuy(null)}>{t('common.cancel')}</button>
+          </div>
+          {savingBulk && <ProgressBar />}
+        </form>
+      )}
+      {saveOpen && (
+        <form
+          className="drawer stack"
+          data-testid="save-drawer"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveToFolder();
+          }}
+        >
+          <strong>{t('saved.saveTitle', { count: pickedRows.length })}</strong>
+          <label className="field">
+            {t('saved.folder')}
+            <select data-testid="save-folder" value={targetFolder} onChange={(event) => setTargetFolder(event.target.value)}>
+              {folders.map((folder) => (
+                <option key={folder.id} value={folder.id}>{`${folder.name} (${folder.count})`}</option>
+              ))}
+              <option value="">{t('saved.newFolder')}</option>
+            </select>
+          </label>
+          {targetFolder === '' && (
+            <label className="field">
+              {t('saved.folderName')}
+              <input data-testid="new-folder-name" value={newFolder} onChange={(event) => setNewFolder(event.target.value)} />
+            </label>
+          )}
+          {saveError && <p className="error">{saveError}</p>}
+          <div className="row">
+            <button className="primary" type="submit">{t('common.save')}</button>
+            <button type="button" onClick={() => setSaveOpen(false)}>{t('common.cancel')}</button>
+          </div>
         </form>
       )}
     </div>

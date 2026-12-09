@@ -46,6 +46,7 @@ export function Layout({
           <NavLink to="/history">{t('nav.history')}</NavLink>
           <NavLink to="/templates">{t('nav.templates')}</NavLink>
           <NavLink to="/purchases">{t('nav.purchases')}</NavLink>
+          <NavLink to="/saved">{t('nav.saved')}</NavLink>
           {me.role === 'admin' && (
             <NavLink
               to="/admin/users"
