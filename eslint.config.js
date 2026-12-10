@@ -2,7 +2,7 @@
 const tseslint = require('typescript-eslint');
 
 module.exports = tseslint.config(
-  { ignores: ['**/dist/**', '**/node_modules/**', 'apps/web/dist/**', 'packages/adapters/snapshots/**'] },
+  { ignores: ['**/dist/**', '**/node_modules/**', 'apps/web/dist/**', 'packages/adapters/snapshots/**', '**/src-tauri/target/**'] },
   ...tseslint.configs.recommended,
   {
     rules: {

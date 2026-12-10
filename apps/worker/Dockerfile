@@ -19,7 +19,8 @@ RUN pnpm --filter @pricelens/worker exec playwright install --with-deps chromium
 # pcshop.ua is behind Cloudflare Turnstile. Headless Chromium is blocked; stable Chrome
 # under Xvfb (Kyiv time, Ukrainian locale) is what gets a results page. See readPastChallenge.
 RUN apt-get update && apt-get install -y --no-install-recommends xvfb xauth \
-  && curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+  && curl -fsSL --ipv4 --retry 5 --retry-all-errors --retry-delay 3 \
+    -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
   && apt-get install -y /tmp/chrome.deb \
   && rm -f /tmp/chrome.deb \
   && rm -rf /var/lib/apt/lists/*
