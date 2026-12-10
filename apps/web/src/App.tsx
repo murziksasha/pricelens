@@ -8,6 +8,7 @@ import { AdminPage } from './pages/AdminPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { LoginPage } from './pages/LoginPage';
 import { PurchasesPage } from './pages/PurchasesPage';
+import { SavedPage } from './pages/SavedPage';
 import { SearchPage } from './pages/SearchPage';
 import { TemplatesPage } from './pages/TemplatesPage';
 
@@ -80,6 +81,7 @@ export function App() {
         <Route path="/history" element={<HistoryPage />} />
         <Route path="/templates" element={<TemplatesPage />} />
         <Route path="/purchases" element={<PurchasesPage />} />
+        <Route path="/saved" element={<SavedPage />} />
         <Route path="/admin/:section" element={me?.role === 'admin' ? <AdminPage /> : <Navigate to="/" replace />} />
       </Route>
     </Routes>

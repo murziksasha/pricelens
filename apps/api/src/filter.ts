@@ -16,6 +16,10 @@ export class ApiExceptionFilter implements ExceptionFilter {
       response.status(409).json({ error: 'conflict' });
       return;
     }
+    if (code === 'folder_name_taken') {
+      response.status(409).json({ error: code });
+      return;
+    }
     if (code === 'not_found') {
       response.status(404).json({ error: code });
       return;

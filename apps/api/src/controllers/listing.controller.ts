@@ -10,11 +10,13 @@ import {
   Query,
   Req,
 } from '@nestjs/common';
-import { audit, mergeGroups, splitListings, attachGroup, groupPriceHistory, listingPriceHistory } from '@pricelens/pipeline';
+import { audit, bulkMark, bulkVisit, mergeGroups, splitListings, attachGroup, groupPriceHistory, listingPriceHistory } from '@pricelens/pipeline';
 import {
   groupMergeSchema,
   groupSplitSchema,
   markSchema,
+  bulkMarkSchema,
+  bulkVisitSchema,
   noteSchema,
   groupPatchSchema,
   listingSpecsSchema,
@@ -31,6 +33,19 @@ export class ListingController {
   async visit(@Req() req: Request, @Param('id') id: string) {
     await this.prisma.visit.create({ data: { userId: userOf(req).id, listingId: id } });
     return { ok: true };
+  }
+
+  /** FR-VIS-007: bulk visit for the selected rows. */
+  @Post('listings/bulk-visit')
+  bulkVisit(@Req() req: Request, @Body() body: unknown) {
+    return bulkVisit(this.prisma, userOf(req).id, parse(bulkVisitSchema, body).listingIds);
+  }
+
+  /** FR-VIS-007: bulk Interesting / Rejected / Contacted. Bought goes through POST /purchases (FR-BUY-007). */
+  @Post('listings/bulk-mark')
+  bulkMark(@Req() req: Request, @Body() body: unknown) {
+    const input = parse(bulkMarkSchema, body);
+    return bulkMark(this.prisma, userOf(req).id, input.listingIds, input.status);
   }
 
   @Post('listings/:id/mark')
