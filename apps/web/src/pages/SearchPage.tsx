@@ -1,17 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useOutletContext } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useOutletContext, useSearchParams } from 'react-router-dom';
 import type { Me } from '../App';
 import { api, ApiError } from '../lib/api';
 import { inDesktopApp, openExternal } from '../lib/open';
 import { allSelected, planBulkPurchase, selectAll, toggleId } from '../lib/selection';
 import { usePrefs } from '../lib/i18n';
+import { discountVsNew, groupRows, spanRange, visibleRows, type ResultSort } from '../lib/results';
 import { ProgressBar } from '../components/ProgressBar';
 import { PriceHistory } from '../components/PriceHistory';
 
-interface SiteRow { id: string; name: string; selected: boolean; enabled: boolean }
+type Health = 'paused' | 'green' | 'yellow' | 'red' | 'unknown';
+
+interface SiteRow { id: string; name: string; selected: boolean; enabled: boolean; health?: Health }
 interface GroupRow { id: string; name: string; siteIds: string[] }
 interface FolderRow { id: string; name: string; count: number }
-type BulkStatus = 'interesting' | 'rejected' | 'contacted';
 interface ResultRow {
   listingId: string;
   title: string;
@@ -47,11 +49,25 @@ interface ResultRow {
   seller: string | null;
 }
 
+interface SearchView {
+  done: boolean;
+  failed?: boolean;
+  query?: string;
+  filters?: { priceMin?: number | null; priceMax?: number | null; condition?: string | null; city?: string | null } | null;
+  siteIds?: string[];
+  rows: ResultRow[];
+  runs: Array<{ siteName: string; status: string; error: string | null }>;
+}
+
 const COLUMNS = ['title', 'price', 'site', 'location', 'condition', 'deal'] as const;
+const SPEC_KEYS = ['brand', 'model', 'cpu', 'ramGb', 'storageGb', 'gpu', 'screenIn'] as const;
+const MARKS = ['interesting', 'rejected', 'bought', 'contacted'] as const;
 
 export function SearchPage() {
   const { t } = usePrefs();
   const { me } = useOutletContext<{ me: Me }>();
+  const [params, setParams] = useSearchParams();
+  const rerunId = params.get('rerun');
   const [sites, setSites] = useState<SiteRow[]>([]);
   const [groups, setGroups] = useState<GroupRow[]>([]);
   const [query, setQuery] = useState('');
@@ -60,8 +76,11 @@ export function SearchPage() {
   const [condition, setCondition] = useState('');
   const [city, setCity] = useState('');
   const [rows, setRows] = useState<ResultRow[]>([]);
-  const [runs, setRuns] = useState<Array<{ siteName: string; status: string; error: string | null }>>([]);
+  const [runs, setRuns] = useState<SearchView['runs']>([]);
   const [hideVisited, setHideVisited] = useState(false);
+  const [hideRejected, setHideRejected] = useState(false);
+  const [hideDuplicates, setHideDuplicates] = useState(false);
+  const [sort, setSort] = useState<ResultSort>('price');
   const [cursor, setCursor] = useState(0);
   const [picked, setPicked] = useState<string[]>([]);
   const [compare, setCompare] = useState(false);
@@ -82,6 +101,9 @@ export function SearchPage() {
   const [targetFolder, setTargetFolder] = useState('');
   const [newFolder, setNewFolder] = useState('');
   const [saveError, setSaveError] = useState('');
+  const [pendingSiteIds, setPendingSiteIds] = useState<string[] | null>(null);
+  const runFlag = useRef({ cancelled: false });
+  const restoredFor = useRef<string | null>(null);
 
   useEffect(() => {
     if (!buy) return;
@@ -98,52 +120,98 @@ export function SearchPage() {
     });
   }, []);
 
-  const visible = useMemo(() => {
-    return rows.filter((row) => {
-      if (hideVisited && row.visited) return false;
-      if (filter && !`${row.title} ${row.siteName} ${row.location ?? ''}`.toLowerCase().includes(filter.toLowerCase())) return false;
-      return true;
-    });
-  }, [rows, hideVisited, filter]);
+  useEffect(() => {
+    if (!pendingSiteIds || sites.length === 0) return;
+    setSites((list) => list.map((site) => ({ ...site, selected: pendingSiteIds.includes(site.id) })));
+    setPendingSiteIds(null);
+  }, [pendingSiteIds, sites.length]);
 
-  const visibleIds = useMemo(() => visible.map((row) => row.listingId), [visible]);
-  // Bulk actions act on selected rows of the current results (FR-VIS-007).
+  useEffect(() => () => {
+    runFlag.current.cancelled = true;
+  }, []);
+
+  async function loadSearch(id: string, restore: boolean, flag: { cancelled: boolean }) {
+    setSearching(true);
+    setFailed(false);
+    try {
+      let done = false;
+      while (!done) {
+        if (flag.cancelled) return;
+        const view = await api<SearchView>(`/api/searches/${id}`);
+        if (flag.cancelled) return;
+        setRows(view.rows);
+        setRuns(view.runs);
+        if (restore && restoredFor.current !== id) {
+          restoredFor.current = id;
+          if (view.query) setQuery(view.query);
+          const filters = view.filters ?? {};
+          setPriceMin(filters.priceMin != null ? String(filters.priceMin) : '');
+          setPriceMax(filters.priceMax != null ? String(filters.priceMax) : '');
+          setCondition(filters.condition || '');
+          setCity(filters.city || '');
+          if (view.siteIds) setPendingSiteIds(view.siteIds);
+        }
+        done = view.done;
+        if (view.failed) setFailed(true);
+        if (!done) await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    } finally {
+      if (!flag.cancelled) setSearching(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!rerunId) return;
+    const flag = { cancelled: false };
+    runFlag.current = flag;
+    void loadSearch(rerunId, true, flag);
+    return () => {
+      flag.cancelled = true;
+    };
+  }, [rerunId]);
+
+  const visible = useMemo(
+    () => visibleRows(rows, { hideVisited, hideRejected, hideDuplicates, filter }),
+    [rows, hideVisited, hideRejected, hideDuplicates, filter],
+  );
+  const grouped = useMemo(() => groupRows(visible, sort), [visible, sort]);
+  const flat = useMemo(() => grouped.flatMap((group) => group.rows), [grouped]);
+
+  useEffect(() => {
+    setCursor((value) => Math.min(value, Math.max(flat.length - 1, 0)));
+  }, [flat.length]);
+
+  function toggle(id: string) {
+    setSites((current) => current.map((site) => (site.id === id ? { ...site, selected: !site.selected } : site)));
+  }
+
+  function togglePick(id: string) {
+    setPicked((current) => toggleId(current, id));
+  }
+
+  // Selection covers rows passing the current filter, in display order (FR-VIS-007).
+  const visibleIds = useMemo(() => flat.map((row) => row.listingId), [flat]);
   const pickedRows = useMemo(() => rows.filter((row) => picked.includes(row.listingId)), [rows, picked]);
 
   function patchRows(ids: string[], patch: Partial<ResultRow>) {
     setRows((current) => current.map((row) => (ids.includes(row.listingId) ? { ...row, ...patch } : row)));
   }
 
-  function visitedNow() {
-    return { login: me?.login ?? null, visitedAt: new Date().toISOString() };
-  }
-
-  /** FR-VIS-001: opening a listing through the app records a visit. */
-  function recordVisit(row: ResultRow) {
-    patchRows([row.listingId], { visited: visitedNow() });
-    void api(`/api/listings/${row.listingId}/visit`, { method: 'POST' }).catch(() => undefined);
-  }
-
-  /** FR-UI-008: Enter on the current row; also used for links outside the table. */
+  /** FR-UI-008: Enter on the current row. */
   function openRow(row: ResultRow) {
-    recordVisit(row);
+    void markVisit(row);
     void openExternal(row.url);
-  }
-
-  async function markOne(row: ResultRow, status: BulkStatus) {
-    await api(`/api/listings/${row.listingId}/mark`, { method: 'POST', body: JSON.stringify({ status }) });
-    patchRows([row.listingId], { mark: status });
   }
 
   async function bulkVisit() {
     const ids = pickedRows.map((row) => row.listingId);
     if (ids.length === 0) return;
     await api('/api/listings/bulk-visit', { method: 'POST', body: JSON.stringify({ listingIds: ids }) });
-    patchRows(ids, { visited: visitedNow() });
+    patchRows(ids, { visited: { login: me.login, visitedAt: new Date().toISOString() } });
     setBulkMsg(t('bulk.done', { count: ids.length }));
   }
 
-  async function bulkMark(status: BulkStatus) {
+  async function bulkMark(status: 'interesting' | 'rejected' | 'contacted') {
     const ids = pickedRows.map((row) => row.listingId);
     if (ids.length === 0) return;
     await api('/api/listings/bulk-mark', { method: 'POST', body: JSON.stringify({ listingIds: ids, status }) });
@@ -195,8 +263,8 @@ export function SearchPage() {
     }
   }
 
-  function toggle(id: string) {
-    setSites((current) => current.map((site) => (site.id === id ? { ...site, selected: !site.selected } : site)));
+  function patchRow(id: string, patch: Partial<ResultRow>) {
+    setRows((current) => current.map((row) => (row.listingId === id ? { ...row, ...patch } : row)));
   }
 
   async function search() {
@@ -207,6 +275,10 @@ export function SearchPage() {
     setRuns([]);
     setPicked([]);
     setBulkMsg('');
+    runFlag.current.cancelled = true;
+    const flag = { cancelled: false };
+    runFlag.current = flag;
+    if (rerunId) setParams({}, { replace: true });
     try {
       const created = await api<{ id: string }>('/api/searches', {
         method: 'POST',
@@ -221,17 +293,13 @@ export function SearchPage() {
           },
         }),
       });
-      let done = false;
-      while (!done) {
-        const view = await api<{ done: boolean; failed?: boolean; rows: ResultRow[]; runs: typeof runs }>(`/api/searches/${created.id}`);
-        setRows(view.rows);
-        setRuns(view.runs);
-        done = view.done;
-        if (view.failed) setFailed(true);
-        if (!done) await new Promise((resolve) => setTimeout(resolve, 400));
+      if (flag.cancelled) return;
+      await loadSearch(created.id, false, flag);
+    } catch {
+      if (!flag.cancelled) {
+        setFailed(true);
+        setSearching(false);
       }
-    } finally {
-      setSearching(false);
     }
   }
 
@@ -252,20 +320,20 @@ export function SearchPage() {
         setPicked([]);
         return;
       }
-      const row = visible[cursor];
+      const row = flat[cursor];
       if (!row) return;
       const key = event.key.toLowerCase();
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        setCursor((value) => Math.min(visible.length - 1, value + 1));
+        setCursor((value) => Math.min(flat.length - 1, value + 1));
       }
       if (event.key === 'ArrowUp') {
         event.preventDefault();
         setCursor((value) => Math.max(0, value - 1));
       }
-      if (key === 'v') recordVisit(row);
-      if (key === 'i') void markOne(row, 'interesting');
-      if (key === 'r') void markOne(row, 'rejected');
+      if (key === 'v') void markVisit(row);
+      if (key === 'i') void markStatus(row, 'interesting');
+      if (key === 'r') void markStatus(row, 'rejected');
       if (key === 'b') setBuy(row);
       if (event.key === ' ' && tag !== 'BUTTON' && tag !== 'A') {
         event.preventDefault();
@@ -279,10 +347,46 @@ export function SearchPage() {
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cursor, visible, buy, bulkBuy, saveOpen, me]);
+  }, [cursor, flat, me.login, buy, bulkBuy, saveOpen]);
 
-  const start = Math.max(0, cursor - 20);
-  const windowRows = visible.slice(start, start + 60);
+  async function markVisit(row: ResultRow) {
+    const previous = row.visited;
+    patchRow(row.listingId, { visited: { login: me.login, visitedAt: new Date().toISOString() } });
+    try {
+      await api(`/api/listings/${row.listingId}/visit`, { method: 'POST' });
+    } catch {
+      patchRow(row.listingId, { visited: previous });
+    }
+  }
+
+  async function markStatus(row: ResultRow, status: string) {
+    const previous = row.mark;
+    patchRow(row.listingId, { mark: status });
+    try {
+      await api(`/api/listings/${row.listingId}/mark`, { method: 'POST', body: JSON.stringify({ status }) });
+    } catch {
+      patchRow(row.listingId, { mark: previous });
+    }
+  }
+
+  const colCount = 1 + cols.length;
+
+  function headerSpecs(specs: ResultRow['specs']): string {
+    if (!specs) return '';
+    const bits: string[] = [];
+    if (specs.cpu) bits.push(String(specs.cpu));
+    if (specs.ramGb != null) bits.push(t('specs.ramValue', { value: specs.ramGb }));
+    if (specs.storageGb != null) bits.push(t('specs.storageValue', { value: specs.storageGb }));
+    return bits.join(' · ');
+  }
+
+  function specValue(key: (typeof SPEC_KEYS)[number], value: string | number | null): string {
+    if (value == null || value === '') return '';
+    if (key === 'ramGb') return t('specs.ramValue', { value });
+    if (key === 'storageGb') return t('specs.storageValue', { value });
+    if (key === 'screenIn') return t('specs.screenValue', { value });
+    return String(value);
+  }
 
   return (
     <div className="layout">
@@ -298,12 +402,16 @@ export function SearchPage() {
             {group.name}
           </button>
         ))}
-        {sites.map((site) => (
-          <label key={site.id} className="row">
-            <input data-testid={`site-${site.name}`} type="checkbox" checked={site.selected} onChange={() => toggle(site.id)} />
-            {site.name}
-          </label>
-        ))}
+        {sites.map((site) => {
+          const health = site.health ?? 'unknown';
+          return (
+            <label key={site.id} className="row">
+              <input data-testid={`site-${site.name}`} type="checkbox" checked={site.selected} onChange={() => toggle(site.id)} />
+              <span className={`health ${health}`} title={t(`sites.health.${health}`)} />
+              {site.name}
+            </label>
+          );
+        })}
         <label className="field">{t('search.priceMin')}<input value={priceMin} onChange={(event) => setPriceMin(event.target.value)} /></label>
         <label className="field">{t('search.priceMax')}<input value={priceMax} onChange={(event) => setPriceMax(event.target.value)} /></label>
         <label className="field">
@@ -321,7 +429,17 @@ export function SearchPage() {
           <input id="q" data-testid="search" placeholder={t('search.placeholder')} value={query} onChange={(event) => setQuery(event.target.value)} />
           <button className="primary" type="submit">{t('search.submit')}</button>
           <label className="row"><input type="checkbox" checked={hideVisited} onChange={(event) => setHideVisited(event.target.checked)} />{t('results.hideVisited')}</label>
+          <label className="row"><input type="checkbox" checked={hideRejected} onChange={(event) => setHideRejected(event.target.checked)} />{t('results.hideRejected')}</label>
+          <label className="row"><input type="checkbox" checked={hideDuplicates} onChange={(event) => setHideDuplicates(event.target.checked)} />{t('results.hideDuplicates')}</label>
           <input placeholder={t('results.filter')} value={filter} onChange={(event) => setFilter(event.target.value)} />
+          <label className="field">
+            {t('results.sort')}
+            <select aria-label={t('results.sort')} value={sort} onChange={(event) => setSort(event.target.value as ResultSort)}>
+              <option value="price">{t('results.sortPrice')}</option>
+              <option value="vsNew">{t('results.sortVsNew')}</option>
+              <option value="days">{t('results.sortDays')}</option>
+            </select>
+          </label>
           <button type="button" onClick={() => setCompare(true)}>{t('compare.title')}</button>
         </form>
         {searching && (
@@ -402,107 +520,129 @@ export function SearchPage() {
               </tr>
             </thead>
             <tbody>
-              {windowRows.map((row, index) => {
-                const absolute = start + index;
+              {grouped.map((group) => {
+                const head = group.rows[0]!;
+                const specs = headerSpecs(group.rows.map((row) => row.specs).find((specs) => headerSpecs(specs)) ?? head.specs);
                 return (
-                  <tr
-                    key={row.listingId}
-                    className={`${row.visited ? 'dim' : ''} ${absolute === cursor ? 'selected' : ''} ${picked.includes(row.listingId) ? 'picked' : ''}`}
-                    onClick={(event) => {
-                      setCursor(absolute);
-                      const el = event.target as HTMLElement;
-                      // Keep keyboard focus on the table so Enter / V / I / R / B act on this row (FR-UI-005).
-                      if (!el.closest('a, input, button, select, label')) {
-                        (event.currentTarget.closest('.table-wrap') as HTMLElement | null)?.focus({ preventScroll: true });
-                        // FR-UI-006: Ctrl/Cmd+click on the row (not on the title link) toggles selection.
-                        if (event.ctrlKey || event.metaKey) setPicked((current) => toggleId(current, row.listingId));
-                      }
-                    }}
+                  <GroupBlock
+                    key={group.id}
+                    name={group.id === 'ungrouped' ? t('results.ungrouped') : (group.name || t('results.ungrouped'))}
+                    specs={specs}
+                    newRange={spanRange(group.rows.map((row) => row.newRange))}
+                    usedRange={spanRange(group.rows.map((row) => row.usedRange))}
+                    colCount={colCount}
+                    t={t}
                   >
-                    <td className="pick">
-                      <input
-                        type="checkbox"
-                        data-testid={`pick-${row.listingId}`}
-                        aria-label={t('bulk.selectRow')}
-                        checked={picked.includes(row.listingId)}
-                        onChange={() => setPicked((current) => toggleId(current, row.listingId))}
-                      />
-                    </td>
-                    {cols.includes('title') && (
-                      <td>
-                        {row.imageUrl && <img className="thumb" alt="" src={row.imageUrl} />}{' '}
-                        <a
-                          className="title-link"
-                          data-testid={`open-${row.listingId}`}
-                          href={row.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                    {group.rows.map((row) => {
+                      const absolute = flat.indexOf(row);
+                      const vsNew = discountVsNew(row);
+                      return (
+                        <tr
+                          key={row.listingId}
+                          data-testid="result-row"
+                          className={`${row.visited ? 'dim' : ''} ${absolute === cursor ? 'selected' : ''} ${picked.includes(row.listingId) ? 'picked' : ''}`}
                           onClick={(event) => {
-                            // FR-UI-008: plain click / Ctrl+click / middle click use the browser's own new-tab handling.
-                            recordVisit(row);
-                            if (inDesktopApp()) {
-                              event.preventDefault();
-                              void openExternal(row.url);
+                            setCursor(absolute);
+                            const el = event.target as HTMLElement;
+                            // Keep keyboard focus on the table so Enter / V / I / R / B act on this row (FR-UI-005).
+                            if (!el.closest('a, input, button, select, label')) {
+                              (event.currentTarget.closest('.table-wrap') as HTMLElement | null)?.focus({ preventScroll: true });
+                              // FR-UI-006: Ctrl/Cmd+click on the row (not on the title link) toggles selection.
+                              if (event.ctrlKey || event.metaKey) togglePick(row.listingId);
                             }
                           }}
-                          onAuxClick={(event) => {
-                            if (event.button === 1) recordVisit(row);
-                          }}
                         >
-                          {row.title}
-                        </a>
-                        {row.mark && <span className={`badge mark-${row.mark}`}>{t(`marks.${row.mark}`)}</span>}
-                        {row.visited && <span className="badge">{t('results.openedBy', { user: row.visited.login || t('users.deletedAccount'), date: row.visited.visitedAt.slice(0, 10) })}</span>}
-                        {row.duplicateOf && <span className="badge">{t('results.duplicate')}</span>}
-                        {row.defects?.map((tag) => <span key={tag} className="badge bad">{t(`results.defect.${tag}`)}</span>)}
-                        {row.priceDropped && (
-                          <span className="badge warn">
-                            {t('results.priceDrop')}
-                            {row.priceDrop != null && ` −${Math.round(row.priceDrop)}`}
-                          </span>
-                        )}
-                        <span className="muted"> {t('results.daysListed', { count: row.daysListed })}</span>
-                        {row.sellerHint && <span className="badge deal">{t(`results.sellerHint.${row.sellerHint}`)}</span>}
-                        {row.bought && <span className="badge">{t('purchase.badge', { count: row.bought.count, price: row.bought.lastPrice, date: row.bought.lastAt.slice(0, 10) })}</span>}
-                        {row.priceHint != null && row.priceHint > 0 && <span className="badge deal">{t('purchase.cheaper', { amount: Math.round(row.priceHint) })}</span>}
-                        {row.groupName && <span className="muted"> {row.groupName}</span>}
-                        {row.newRange && <span className="muted"> {t('groups.rangeNew')} {row.newRange.min}-{row.newRange.max}</span>}
-                        {row.usedRange && <span className="muted"> {t('groups.rangeUsed')} {row.usedRange.min}-{row.usedRange.max}</span>}
-                        {row.partsRange && <span className="muted"> {t('groups.rangeParts')} {row.partsRange.min}-{row.partsRange.max}</span>}
-                        {absolute === cursor && row.groupId && <PriceHistory groupId={row.groupId} />}
-                      </td>
-                    )}
-                    {cols.includes('price') && (
-                      <td>
-                        {row.price} {row.currency}
-                        {row.currency !== 'UAH' && row.priceUah != null && (
-                          <div className="muted">{t('results.approxUah', { amount: Math.round(row.priceUah) })}</div>
-                        )}
-                      </td>
-                    )}
-                    {cols.includes('site') && <td>{row.siteName}</td>}
-                    {cols.includes('location') && <td>{row.location}</td>}
-                    {cols.includes('condition') && <td>{row.condition}</td>}
-                    {cols.includes('deal') && (
-                      <td>
-                        <span className={`badge ${row.deal.label === 'deal' ? 'deal' : row.deal.label === 'yellow' ? 'warn' : ''}`}>
-                          {row.deal.label === 'insufficient' ? t('results.insufficient') : `${Math.round((row.deal.score || 0) * 100)}%`}
-                        </span>
-                        {row.buyBelow != null && (
-                          <span className={`badge ${row.priceUah != null && row.priceUah <= row.buyBelow ? 'deal' : ''}`}>
-                            {t('results.buyBelow', { amount: row.buyBelow })}
-                          </span>
-                        )}
-                        {row.profit != null && (
-                          <span className="muted">
-                            {' '}
-                            {t('results.profit')} {Math.round(row.profit)}{' '}
-                            <span className="badge">{t(`results.saleSource.${row.expectedSource}`, { count: row.expectedSamples })}</span>
-                          </span>
-                        )}
-                      </td>
-                    )}
-                  </tr>
+                          <td className="pick">
+                            <input
+                              type="checkbox"
+                              data-testid={`pick-${row.listingId}`}
+                              aria-label={t('results.comparePick')}
+                              checked={picked.includes(row.listingId)}
+                              onChange={() => togglePick(row.listingId)}
+                              onClick={(event) => event.stopPropagation()}
+                            />
+                          </td>
+                          {cols.includes('title') && (
+                            <td>
+                              {row.imageUrl && <img className="thumb" alt="" src={row.imageUrl} />}{' '}
+                              <a
+                                className="title-link"
+                                data-testid={`open-${row.listingId}`}
+                                href={row.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(event) => {
+                                  // FR-UI-008: plain click / Ctrl+click / middle click use the browser's own new-tab handling.
+                                  void markVisit(row);
+                                  if (inDesktopApp()) {
+                                    event.preventDefault();
+                                    void openExternal(row.url);
+                                  }
+                                }}
+                                onAuxClick={(event) => {
+                                  if (event.button === 1) void markVisit(row);
+                                }}
+                              >
+                                {row.title}
+                              </a>
+                              {row.visited && <span className="badge">{t('results.openedBy', { user: row.visited.login || t('users.deletedAccount'), date: row.visited.visitedAt.slice(0, 10) })}</span>}
+                              {row.mark && MARKS.includes(row.mark as (typeof MARKS)[number]) && <span className="badge">{t(`marks.${row.mark}`)}</span>}
+                              {row.duplicateOf && <span className="badge">{t('results.duplicate')}</span>}
+                              {row.defects?.map((tag) => <span key={tag} className="badge bad">{t(`results.defect.${tag}`)}</span>)}
+                              {row.priceDropped && (
+                                <span className="badge warn">
+                                  {t('results.priceDrop')}
+                                  {row.priceDrop != null && ` −${Math.round(row.priceDrop)}`}
+                                </span>
+                              )}
+                              <span className="muted"> {t('results.daysListed', { count: row.daysListed })}</span>
+                              {row.sellerHint && <span className="badge deal">{t(`results.sellerHint.${row.sellerHint}`)}</span>}
+                              {row.bought && <span className="badge">{t('purchase.badge', { count: row.bought.count, price: row.bought.lastPrice, date: row.bought.lastAt.slice(0, 10) })}</span>}
+                              {row.priceHint != null && row.priceHint > 0 && <span className="badge deal">{t('purchase.cheaper', { amount: Math.round(row.priceHint) })}</span>}
+                              {absolute === cursor && row.groupId && <PriceHistory groupId={row.groupId} />}
+                            </td>
+                          )}
+                          {cols.includes('price') && (
+                            <td>
+                              {row.price} {row.currency}
+                              {row.currency !== 'UAH' && row.priceUah != null && (
+                                <div className="muted">{t('results.approxUah', { amount: Math.round(row.priceUah) })}</div>
+                              )}
+                            </td>
+                          )}
+                          {cols.includes('site') && <td>{row.siteName}</td>}
+                          {cols.includes('location') && <td>{row.location}</td>}
+                          {cols.includes('condition') && <td>{row.condition}</td>}
+                          {cols.includes('deal') && (
+                            <td>
+                              {vsNew != null && (
+                                <span className={`badge ${vsNew > 0 ? 'deal' : ''}`}>
+                                  {vsNew >= 0
+                                    ? t('results.vsNewCheaper', { percent: Math.round(vsNew * 100) })
+                                    : t('results.vsNewDearer', { percent: Math.round(Math.abs(vsNew) * 100) })}
+                                </span>
+                              )}
+                              <span className={`badge ${row.deal.label === 'deal' ? 'deal' : row.deal.label === 'yellow' ? 'warn' : ''}`}>
+                                {row.deal.label === 'insufficient' ? t('results.insufficient') : `${Math.round((row.deal.score || 0) * 100)}%`}
+                              </span>
+                              {row.buyBelow != null && (
+                                <span className={`badge ${row.priceUah != null && row.priceUah <= row.buyBelow ? 'deal' : ''}`}>
+                                  {t('results.buyBelow', { amount: row.buyBelow })}
+                                </span>
+                              )}
+                              {row.profit != null && (
+                                <span className="muted">
+                                  {' '}
+                                  {t('results.profit')} {Math.round(row.profit)}{' '}
+                                  <span className="badge">{t(`results.saleSource.${row.expectedSource}`, { count: row.expectedSamples })}</span>
+                                </span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </GroupBlock>
                 );
               })}
             </tbody>
@@ -525,13 +665,18 @@ export function SearchPage() {
                 <span>{row.siteName}</span>
                 <span>{row.seller}</span>
                 <span>{row.condition}</span>
-                <span>{row.specs ? JSON.stringify(row.specs) : ''}</span>
+                <span>{t('compare.specs')}</span>
+                {SPEC_KEYS.map((key) => {
+                  const text = specValue(key, row.specs?.[key] ?? null);
+                  if (!text) return null;
+                  return <span key={key}>{t(`specs.${key === 'ramGb' ? 'ram' : key === 'storageGb' ? 'storage' : key === 'screenIn' ? 'screen' : key}`)}: {text}</span>;
+                })}
                 <a
                   href={row.url}
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={(event) => {
-                    recordVisit(row);
+                    void markVisit(row);
                     if (inDesktopApp()) {
                       event.preventDefault();
                       void openExternal(row.url);
@@ -565,7 +710,7 @@ export function SearchPage() {
               if (note) {
                 await api(`/api/listings/${buy.listingId}/notes`, { method: 'POST', body: JSON.stringify({ body: note, shared: false }) });
               }
-              patchRows([buy.listingId], { mark: 'bought' });
+              patchRow(buy.listingId, { mark: 'bought' });
               setBuy(null);
             } finally {
               setSavingPurchase(false);
@@ -683,5 +828,37 @@ export function SearchPage() {
         </form>
       )}
     </div>
+  );
+}
+
+function GroupBlock({
+  name,
+  specs,
+  newRange,
+  usedRange,
+  colCount,
+  t,
+  children,
+}: {
+  name: string;
+  specs: string;
+  newRange: { min: number; max: number } | null;
+  usedRange: { min: number; max: number } | null;
+  colCount: number;
+  t: (key: string, vars?: Record<string, string | number>) => string;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <tr className="group-head" data-testid="group-head">
+        <td colSpan={colCount}>
+          {name}
+          {specs && <span className="muted"> {specs}</span>}
+          {newRange && <span className="muted"> {t('groups.rangeNew')} {Math.round(newRange.min)}–{Math.round(newRange.max)}</span>}
+          {usedRange && <span className="muted"> {t('groups.rangeUsed')} {Math.round(usedRange.min)}–{Math.round(usedRange.max)}</span>}
+        </td>
+      </tr>
+      {children}
+    </>
   );
 }

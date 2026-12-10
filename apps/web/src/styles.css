@@ -77,6 +77,11 @@ table.grid .pick { width: 24px; text-align: center; }
 a.title-link { color: inherit; text-decoration: underline; text-decoration-color: var(--line); cursor: pointer; }
 a.title-link:hover, a.title-link:focus-visible { color: var(--accent); text-decoration-color: currentColor; }
 .bulk-bar { flex-wrap: wrap; gap: 6px; }
+table.grid tr.group-head td { white-space: normal; background: var(--panel); font-weight: 600; }
+.health { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 auto; background: var(--line); }
+.health.green { background: var(--deal); }
+.health.yellow { background: var(--warn); }
+.health.red, .health.paused { background: var(--bad); }
 .badge { display: inline-block; border-radius: 999px; padding: 0 6px; font-size: 11px; border: 1px solid var(--line); }
 .badge.deal { color: var(--deal); }
 .badge.warn { color: var(--warn); }

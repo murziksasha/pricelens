@@ -386,7 +386,8 @@ export function listingsFromSiteRules(
     const node = $(card);
     const titleNode = node.find(rules.title).first();
     const title = decodeEntities(titleNode.text().replace(/\s+/g, ' ').trim() || titleNode.attr('title') || '');
-    const href = (rules.url ? node.find(rules.url).first() : titleNode).attr('href');
+    // The card itself is the link on some shops (pcshop.ua `a.product-thumb`).
+    const href = (rules.url ? node.find(rules.url).first() : titleNode).attr('href') || node.attr('href');
     const url = absUrl(options.baseUrl, href);
     const priceNode = node.find(rules.price).first();
     const rawPrice = ((rules.priceAttr ? priceNode.attr(rules.priceAttr) : undefined) ?? priceNode.text())

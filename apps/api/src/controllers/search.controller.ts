@@ -60,9 +60,18 @@ export class SearchController {
 
   @Get(':id')
   async one(@Param('id') id: string) {
-    const progress = await searchProgress(this.prisma, id);
+    const [progress, search] = await Promise.all([
+      searchProgress(this.prisma, id),
+      this.prisma.search.findUnique({ where: { id }, select: { query: true, filters: true, siteIds: true } }),
+    ]);
     const rows = progress.status === 'missing' ? [] : await searchRows(this.prisma, id);
-    return { ...progress, rows };
+    return {
+      ...progress,
+      query: search?.query ?? '',
+      filters: search?.filters ?? {},
+      siteIds: search?.siteIds ?? [],
+      rows,
+    };
   }
 
   @Sse(':id/stream')

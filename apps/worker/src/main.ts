@@ -15,7 +15,7 @@ import {
   drainQueuedSearches,
   refreshNbuRates,
 } from '@pricelens/pipeline';
-import { capturePage, readRenderedHtml } from './browser';
+import { capturePage, needsChallengeBrowser, readPastChallenge, readRenderedHtml } from './browser';
 
 const prisma = new PrismaClient();
 const guardUrl = async (url: string) => {
@@ -37,6 +37,22 @@ async function load(
   site: { id: string; domain?: string; maxConcurrency: number; minDelayMs: number; pausedUntil: Date | null; useBrowser?: boolean },
   url: string,
 ) {
+  if (needsChallengeBrowser(site.domain)) {
+    await guardUrl(url);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const rendered = await readPastChallenge(url);
+        const usable =
+          rendered && !looksBlockedPage(rendered) && extractListings(rendered, { baseUrl: `https://${site.domain ?? ''}/` }).length > 0;
+        if (usable) return rendered;
+        console.error('challenge_browser_unusable', url);
+      } catch (error) {
+        console.error('challenge_browser_failed', error instanceof Error ? error.message : error);
+      }
+    }
+    // Plain HTTP only receives the Turnstile wall, and three of those pause the site.
+    throw new Error('upstream_blocked');
+  }
   if (site.useBrowser) {
     await guardUrl(url);
     try {

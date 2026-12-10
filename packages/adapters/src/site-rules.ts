@@ -68,6 +68,13 @@ export const SITE_RULES: Record<string, SiteRules> = {
     image: 'img.image-primary, img',
     currency: 'UAH',
   },
+  'pcshop.ua': {
+    card: 'a.product-thumb',
+    title: '.product-thumb__name',
+    price: '.product-thumb__price',
+    image: 'img.product-thumb__image',
+    currency: 'UAH',
+  },
   'ek.ua': {
     card: 'article.model-short-div',
     title: 'td.model-conf-title a.no-u',

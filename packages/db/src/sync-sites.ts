@@ -8,8 +8,9 @@ export interface SiteSyncChange {
 
 /**
  * Moves built-in sites that still hold an earlier built-in search URL or domain to the current
- * catalogue values. Sites an admin changed by hand (any other URL) are left alone. Safe to run on
- * every start; the seed only runs on an empty database, so this is how URL fixes reach old installs.
+ * catalogue values. A site still on the current built-in URL also picks up a catalogue change to
+ * `useBrowser` (pcshop.ua needs a browser). Sites an admin changed by hand (any other URL) are left
+ * alone. Safe to run on every start; the seed only runs on an empty database.
  */
 export async function syncBuiltinSites(
   prisma: PrismaClient,
@@ -29,6 +30,9 @@ export async function syncBuiltinSites(
     if (row.domain !== entry.domain && (entry.legacyDomains ?? []).includes(row.domain)) {
       data.domain = entry.domain;
       data.name = entry.name;
+    }
+    if (row.urlTemplate === entry.urlTemplate && Boolean(row.useBrowser) !== entry.useBrowser) {
+      data.useBrowser = entry.useBrowser;
     }
     if (Object.keys(data).length === 0) continue;
     await prisma.site.update({ where: { id: row.id }, data });

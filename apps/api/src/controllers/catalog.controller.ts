@@ -22,6 +22,7 @@ import type { Request } from 'express';
 import { AdminGuard } from '../auth';
 import { PrismaService } from '../prisma.service';
 import { parse, userOf } from '../http';
+import { siteHealthLabel } from '../site-status';
 
 @Controller()
 export class CatalogController {
@@ -30,12 +31,19 @@ export class CatalogController {
   @Get('me/sites')
   async mySites(@Req() req: Request) {
     const me = userOf(req);
-    const [sites, groups, selected] = await Promise.all([
+    const [sites, groups, selected, health] = await Promise.all([
       this.prisma.site.findMany({ orderBy: [{ priority: 'asc' }, { name: 'asc' }] }),
       this.prisma.siteGroup.findMany({ include: { members: true } }),
       this.prisma.userSiteSelection.findMany({ where: { userId: me.id } }),
+      this.prisma.siteHealth.findMany({
+        distinct: ['siteId'],
+        orderBy: [{ siteId: 'asc' }, { checkedAt: 'desc' }],
+        select: { siteId: true, status: true },
+      }),
     ]);
     const picked = new Map(selected.map((row) => [row.siteId, row.selected]));
+    const latest = new Map(health.map((row) => [row.siteId, row.status]));
+    const now = new Date();
     return {
       sites: sites.map((site) => ({
         id: site.id,
@@ -48,6 +56,7 @@ export class CatalogController {
         regionTags: site.regionTags,
         pollIntervalMinutes: site.pollIntervalMinutes,
         selected: picked.get(site.id) ?? true,
+        health: siteHealthLabel(site.pausedUntil, latest.get(site.id), now),
       })),
       groups: groups.map((group) => ({
         id: group.id,

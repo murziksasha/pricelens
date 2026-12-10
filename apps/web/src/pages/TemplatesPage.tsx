@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import { usePrefs } from '../lib/i18n';
 import { ProgressBar } from '../components/ProgressBar';
@@ -14,6 +15,7 @@ interface Template {
 
 export function TemplatesPage() {
   const { t } = usePrefs();
+  const navigate = useNavigate();
   const [rows, setRows] = useState<Template[]>([]);
   const [sites, setSites] = useState<Array<{ id: string; name: string }>>([]);
   const [name, setName] = useState('');
@@ -54,7 +56,7 @@ export function TemplatesPage() {
         done = view.done;
         if (!done) await new Promise((resolve) => setTimeout(resolve, 400));
       }
-      setMessage(result.id);
+      navigate(`/?rerun=${result.id}`);
       load();
     } finally {
       setRunningId(null);

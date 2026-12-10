@@ -137,6 +137,8 @@ describe.skipIf(!run)('API integration', () => {
     expect(search.status).toBe(201);
     const view = await request(app.getHttpServer()).get(`/api/searches/${search.body.id}`).set('authorization', `Bearer ${token}`);
     expect(view.body.done).toBe(true);
+    expect(view.body.query).toBe('laptop');
+    expect(view.body.siteIds).toEqual(expect.arrayContaining([made.body.id]));
     expect(view.body.runs.some((run: { error: string | null }) => run.error === 'boom')).toBe(true);
     expect(view.body.rows.length).toBeGreaterThan(0);
     expect(view.body.rows.every((row: { price: number }) => row.price >= 10000 && row.price <= 15000)).toBe(true);
@@ -547,5 +549,33 @@ describe.skipIf(!run)('API integration', () => {
     );
     expect(preservedPurchase).toBeDefined();
     expect(preservedPurchase.buyer).toBeNull();
+  });
+
+  it('reports the latest site health and lets a pause win', async () => {
+    const admin = await request(app.getHttpServer()).post('/api/auth/login').send({ login: 'admin', password: 'test-password-123' });
+    const olx = await prisma.site.findFirstOrThrow({ where: { key: 'olx' } });
+    const prom = await prisma.site.findFirstOrThrow({ where: { key: 'prom' } });
+    await prisma.siteHealth.create({ data: { siteId: olx.id, status: 'red', checkedAt: new Date('2026-01-01T00:00:00Z') } });
+    await prisma.siteHealth.create({ data: { siteId: olx.id, status: 'green', checkedAt: new Date('2026-06-01T00:00:00Z') } });
+    await prisma.site.update({ where: { id: prom.id }, data: { pausedUntil: new Date(Date.now() + 60_000) } });
+    const quiet = await prisma.site.create({
+      data: { key: 'quiet-health', name: 'Quiet', domain: 'quiet.test', mode: 'native', urlTemplate: 'https://quiet.test/?q={query}' },
+    });
+    try {
+      const res = await request(app.getHttpServer())
+        .get('/api/me/sites')
+        .set('authorization', `Bearer ${admin.body.token}`);
+      expect(res.status).toBe(200);
+      const olxRow = res.body.sites.find((site: { key: string }) => site.key === 'olx');
+      const promRow = res.body.sites.find((site: { key: string }) => site.key === 'prom');
+      const quietRow = res.body.sites.find((site: { id: string }) => site.id === quiet.id);
+      expect(olxRow.health).toBe('green');
+      expect(olxRow.selected).toBe(true);
+      expect(promRow.health).toBe('paused');
+      expect(quietRow.health).toBe('unknown');
+      expect(quietRow.selected).toBe(true);
+    } finally {
+      await prisma.site.update({ where: { id: prom.id }, data: { pausedUntil: null } });
+    }
   });
 });

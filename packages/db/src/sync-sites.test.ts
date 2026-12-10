@@ -22,7 +22,7 @@ const entry = (over: Partial<CatalogSite>): CatalogSite => ({
   ...over,
 });
 
-function fakePrisma(rows: Array<{ id: string; key: string; urlTemplate: string; domain: string }>) {
+function fakePrisma(rows: Array<{ id: string; key: string; urlTemplate: string; domain: string; useBrowser?: boolean }>) {
   const updates: Array<{ id: string; data: Record<string, unknown> }> = [];
   const prisma = {
     site: {
@@ -68,6 +68,15 @@ describe('syncBuiltinSites', () => {
     });
     await syncBuiltinSites(prisma, [fua]);
     expect(updates[0]!.data).toMatchObject({ domain: 'epicentrk.ua', urlTemplate: 'https://epicentrk.ua/search/?q={query}' });
+  });
+
+  it('turns the browser on when the built-in URL is unchanged (pcshop.ua)', async () => {
+    const { prisma, updates } = fakePrisma([
+      { id: '9', key: 'pcshop', urlTemplate: 'https://pcshop.ua/index.php?route=product/search&search={query}', domain: 'pcshop.ua', useBrowser: false },
+    ]);
+    const changes = await syncBuiltinSites(prisma, [entry({ key: 'pcshop', urlTemplate: 'https://pcshop.ua/index.php?route=product/search&search={query}', domain: 'pcshop.ua', useBrowser: true })]);
+    expect(changes).toEqual([{ key: 'pcshop', fields: ['useBrowser'] }]);
+    expect(updates[0]!.data.useBrowser).toBe(true);
   });
 
   it('ignores catalogue sites that are not in the database', async () => {

@@ -135,6 +135,29 @@ describe('shop anti-bot and error pages', () => {
     expect(calls).toBe(1);
   });
 
+  it('reads pcshop.ua product cards (the card itself is the link)', () => {
+    const html = `<div class="products-thumbs">
+      <a class="product-thumb" href="https://pcshop.ua/ua/ssd-kingston">
+        <img class="product-thumb__image" src="https://pcshop.ua/image/ssd.webp" alt="">
+        <span class="product-thumb__name">SSD накопичувач 1 TB Kingston NV3</span>
+        <span class="product-thumb__id">Код: 96989</span>
+        <span class="product-thumb__price">3 639 грн</span>
+      </a>
+      <a class="product-thumb" href="https://pcshop.ua/ua/ram-kingston">
+        <span class="product-thumb__name">DDR5 16 Gb Kingston</span>
+        <span class="product-thumb__price">5 349 грн</span>
+      </a>
+    </div>`;
+    const items = extractListings(html, { baseUrl: 'https://pcshop.ua/' });
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({
+      title: 'SSD накопичувач 1 TB Kingston NV3',
+      price: 3639,
+      currency: 'UAH',
+      url: 'https://pcshop.ua/ua/ssd-kingston',
+    });
+  });
+
   it('recognises a Cloudflare "Just a moment" wall (pcshop.ua)', () => {
     expect(looksBlockedPage('<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>')).toBe(true);
     expect(looksBlockedPage(read('click.html'))).toBe(false);
