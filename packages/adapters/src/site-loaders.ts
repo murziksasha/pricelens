@@ -1,5 +1,7 @@
+import * as cheerio from 'cheerio';
 import { h2fetch } from './h2fetch';
 import type { ListingDraft } from './extract';
+import { parseMoney } from './money';
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -93,12 +95,81 @@ async function expandRozetka(body: string, fetchImpl: FetchLike, limit: number):
   return JSON.stringify({ pricelensListings: listings });
 }
 
+/** EK.ua's result page currently answers with this shell instead of product cards (FR-REL-004). */
+const EK_SEARCH_FAILED =
+  /Произошел сбой при выполнении поиска|Стався збій під час виконання пошуку|Стався збій під час пошуку/i;
+
+function ekSearchQuery(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (!/(^|\.)ek\.ua$/i.test(parsed.hostname)) return null;
+    const query = parsed.searchParams.get('search_');
+    return query && query.trim() ? query : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The full ek-list.php page is an error shell, while the same query on the quick-search
+ * endpoint still returns titled, priced model links. Use those when the shell has no cards.
+ */
+async function expandEk(url: string, body: string, fetchImpl: FetchLike, limit: number): Promise<string> {
+  const query = ekSearchQuery(url);
+  if (!query || !EK_SEARCH_FAILED.test(body) || /model-short-div/.test(body)) return body;
+  let html = '';
+  try {
+    const endpoint = `https://ek.ua/ua/mtools/mui_qs4.php?input_dom_id_=ek-search&data_=${encodeURIComponent(query)}`;
+    const response = await fetchImpl(endpoint, {
+      headers: {
+        'user-agent': UA,
+        accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+        referer: 'https://ek.ua/ua/',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return body;
+    html = await response.text();
+  } catch {
+    return body;
+  }
+  const $ = cheerio.load(html);
+  const listings: ListingDraft[] = [];
+  $('a.qs-link').each((_, element) => {
+    if (listings.length >= limit) return;
+    const link = $(element);
+    const title = link.find('.qs-str-main').text().replace(/\s+/g, ' ').trim();
+    const href = link.attr('href');
+    const money = parseMoney(link.find('.qs-model-price').text());
+    if (!title || !href || !money || money.amount <= 0) return;
+    const image = link.find('img').attr('src') ?? null;
+    listings.push({
+      title,
+      price: money.amount,
+      currency: money.currency ?? 'UAH',
+      url: new URL(href, 'https://ek.ua/').toString(),
+      imageUrl: image ? new URL(image, 'https://ek.ua/').toString() : null,
+      location: null,
+      postedAt: null,
+      description: null,
+      externalId: null,
+      condition: 'unknown',
+      rawPrice: link.find('.qs-model-price').text().replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim(),
+    });
+  });
+  if (listings.length === 0) return body;
+  return JSON.stringify({ pricelensListings: listings });
+}
+
 /** Second fetch step for sites whose search endpoint returns ids, not listings. */
 export async function expandSearchPage(
   url: string,
   body: string,
   opts: { fetchImpl?: FetchLike; limit?: number } = {},
 ): Promise<string> {
-  if (!needsExpansion(url)) return body;
-  return expandRozetka(body, opts.fetchImpl ?? h2fetch, opts.limit ?? 24);
+  const fetchImpl = opts.fetchImpl ?? h2fetch;
+  const limit = opts.limit ?? 24;
+  if (needsExpansion(url)) return expandRozetka(body, fetchImpl, limit);
+  if (ekSearchQuery(url)) return expandEk(url, body, fetchImpl, limit);
+  return body;
 }
