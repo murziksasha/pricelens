@@ -355,13 +355,29 @@ describe.skipIf(!run)('API integration', () => {
     expect(typeof runRes.body.done).toBe('number');
     expect(typeof runRes.body.id).toBe('string');
     expect(runRes.body.total).toBeGreaterThan(0);
+    expect(runRes.body.siteIds).toHaveLength(runRes.body.total);
+    expect(runRes.body.cancelable).toBe(runRes.body.total > 1);
 
-    // Repeated call returns the in-progress run
+    // Repeated call returns the in-progress run, including a one-site request.
     const secondRes = await request(app.getHttpServer())
       .post('/api/admin/health/run')
       .set('authorization', `Bearer ${admin.body.token}`);
     expect(secondRes.status).toBe(201);
     expect(secondRes.body.id).toBe(runRes.body.id);
+    const siteId = runRes.body.siteIds[0] as string;
+    const joined = await request(app.getHttpServer())
+      .post('/api/admin/health/run')
+      .set('authorization', `Bearer ${admin.body.token}`)
+      .send({ siteId });
+    expect(joined.status).toBe(201);
+    expect(joined.body.id).toBe(runRes.body.id);
+
+    const missing = await request(app.getHttpServer())
+      .post('/api/admin/health/run')
+      .set('authorization', `Bearer ${admin.body.token}`)
+      .send({ siteId: '00000000-0000-0000-0000-000000000000' });
+    expect(missing.status).toBe(404);
+    expect(missing.body.error).toBe('not_found');
 
     // GET /api/admin/health returns sites and latest run
     const getRes = await request(app.getHttpServer())
@@ -369,7 +385,64 @@ describe.skipIf(!run)('API integration', () => {
       .set('authorization', `Bearer ${admin.body.token}`);
     expect(getRes.status).toBe(200);
     expect(Array.isArray(getRes.body.sites)).toBe(true);
+    expect(typeof getRes.body.sites[0].enabled).toBe('boolean');
     expect(['queued', 'running']).toContain(getRes.body.run?.status);
+    expect(getRes.body.run.siteIds).toEqual(runRes.body.siteIds);
+    expect(getRes.body.run.cancelable).toBe(true);
+
+    const cancelled = await request(app.getHttpServer())
+      .post('/api/admin/health/cancel')
+      .set('authorization', `Bearer ${admin.body.token}`);
+    expect(cancelled.status).toBe(201);
+    expect(cancelled.body.status).toBe('cancelled');
+    expect(cancelled.body.id).toBe(runRes.body.id);
+
+    const target = await prisma.site.findUnique({ where: { id: siteId } });
+    await prisma.site.update({ where: { id: siteId }, data: { enabled: false } });
+    const one = await request(app.getHttpServer())
+      .post('/api/admin/health/run')
+      .set('authorization', `Bearer ${admin.body.token}`)
+      .send({ siteId });
+    expect(one.status).toBe(201);
+    expect(one.body.siteIds).toEqual([siteId]);
+    expect(one.body.total).toBe(1);
+    expect(one.body.cancelable).toBe(false);
+    expect(one.body.currentSiteId).toBeNull();
+    const stillOff = await prisma.site.findUnique({ where: { id: siteId } });
+    expect(stillOff?.enabled).toBe(false);
+    await prisma.site.update({ where: { id: siteId }, data: { enabled: target?.enabled ?? true } });
+
+    const deny = await request(app.getHttpServer())
+      .post('/api/admin/health/cancel')
+      .set('authorization', `Bearer ${admin.body.token}`);
+    expect(deny.status).toBe(409);
+    expect(deny.body.error).toBe('health_run_not_cancelable');
+    await prisma.healthRun.update({ where: { id: one.body.id }, data: { status: 'complete', finishedAt: new Date() } });
+
+    const again = await request(app.getHttpServer())
+      .post('/api/admin/health/run')
+      .set('authorization', `Bearer ${admin.body.token}`);
+    expect(again.status).toBe(201);
+    expect(again.body.id).not.toBe(one.body.id);
+    await prisma.healthRun.update({
+      where: { id: again.body.id },
+      data: { status: 'running', startedAt: new Date() },
+    });
+    const stopping = await request(app.getHttpServer())
+      .post('/api/admin/health/cancel')
+      .set('authorization', `Bearer ${admin.body.token}`);
+    expect(stopping.status).toBe(201);
+    expect(stopping.body.status).toBe('canceling');
+    const repeat = await request(app.getHttpServer())
+      .post('/api/admin/health/cancel')
+      .set('authorization', `Bearer ${admin.body.token}`);
+    expect(repeat.status).toBe(201);
+    expect(repeat.body.id).toBe(stopping.body.id);
+    expect(repeat.body.status).toBe('canceling');
+    await prisma.healthRun.update({
+      where: { id: again.body.id },
+      data: { status: 'cancelled', finishedAt: new Date(), currentSiteId: null, currentSiteStartedAt: null },
+    });
   });
 
   it('covers role change, password login, delete self rejected, last admin rejected, other user deleted, and purchase row preserved', async () => {

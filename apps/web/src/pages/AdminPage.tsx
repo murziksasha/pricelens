@@ -508,64 +508,166 @@ function Constructor() {
   );
 }
 
+interface HealthSite {
+  siteId: string;
+  name: string;
+  enabled: boolean;
+  status: string;
+  lastError: string | null;
+  successRate: number | null;
+  latencyMs: number | null;
+  checkedAt: string | null;
+}
+
+interface HealthRunView {
+  id: string;
+  status: string;
+  total: number;
+  done: number;
+  startedAt: string | null;
+  siteIds: string[];
+  currentSiteId: string | null;
+  currentSiteStartedAt: string | null;
+  error: string | null;
+  cancelable: boolean;
+}
+
+interface HealthSummary {
+  status: 'complete' | 'cancelled' | 'error';
+  done: number;
+  total: number;
+}
+
+function healthActive(run: HealthRunView | null) {
+  return Boolean(run && (run.status === 'queued' || run.status === 'running' || run.status === 'canceling'));
+}
+
+function healthErrorText(t: (key: string) => string, code: string) {
+  if (code === 'no_sites' || code === 'not_found' || code === 'health_run_not_active' || code === 'health_run_not_cancelable') {
+    return t(`errors.${code}`);
+  }
+  return code;
+}
+
+function siteStatusLabel(t: (key: string) => string, status: string) {
+  if (status === 'green') return t('health.green');
+  if (status === 'red') return t('health.red');
+  if (status === 'yellow') return t('health.yellow');
+  if (status === 'unknown') return t('health.unknown');
+  return status;
+}
+
 function Health() {
   const { t } = usePrefs();
-  const [rows, setRows] = useState<Array<{ siteId: string; name: string; status: string; lastError: string | null; successRate: number | null; latencyMs: number | null }>>([]);
-  const [run, setRun] = useState<{ id: string; status: string; total: number; done: number } | null>(null);
+  const [rows, setRows] = useState<HealthSite[]>([]);
+  const [run, setRun] = useState<HealthRunView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [summary, setSummary] = useState<HealthSummary | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const watched = useRef(false);
+  const active = healthActive(run);
 
-  async function load() {
-    try {
-      const data = await api<{ sites: typeof rows; run: typeof run }>('/api/admin/health');
-      setRows(data.sites);
-      setRun(data.run);
-      return data.run;
-    } catch (err) {
-      setError(err instanceof ApiError ? err.code : 'error');
-      return null;
+  function takeRun(next: HealthRunView | null) {
+    setRun(next);
+    if (healthActive(next)) {
+      watched.current = true;
+      setSummary(null);
+      return;
+    }
+    if (watched.current && next && (next.status === 'complete' || next.status === 'cancelled' || next.status === 'error')) {
+      watched.current = false;
+      setSummary({ status: next.status, done: next.done, total: next.total });
     }
   }
 
   useEffect(() => {
-    void load();
-  }, []);
-
-  const isRunning = Boolean(run && (run.status === 'queued' || run.status === 'running'));
+    let stop = false;
+    async function pull() {
+      try {
+        const data = await api<{ sites: HealthSite[]; run: HealthRunView | null }>('/api/admin/health');
+        if (stop) return;
+        setRows(data.sites);
+        takeRun(data.run);
+      } catch (err) {
+        if (!stop) setError(err instanceof ApiError ? err.code : 'error');
+      }
+    }
+    void pull();
+    const timer = window.setInterval(() => {
+      void pull();
+    }, active ? 1000 : 5000);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [active]);
 
   useEffect(() => {
-    if (!isRunning) return;
-    const timer = setInterval(() => {
-      void load();
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [isRunning]);
+    if (!active || !run?.currentSiteStartedAt) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active, run?.currentSiteStartedAt]);
 
-  async function checkNow() {
+  async function start(siteId?: string) {
     setError(null);
     try {
-      const newRun = await api<{ id: string; status: string; done: number; total: number }>('/api/admin/health/run', { method: 'POST' });
-      setRun(newRun);
-      await load();
+      const created = await api<HealthRunView>('/api/admin/health/run', {
+        method: 'POST',
+        body: JSON.stringify(siteId ? { siteId } : {}),
+      });
+      takeRun(created);
     } catch (err) {
       setError(err instanceof ApiError ? err.code : 'error');
     }
   }
+
+  async function cancel() {
+    setError(null);
+    try {
+      const next = await api<HealthRunView>('/api/admin/health/cancel', { method: 'POST' });
+      takeRun(next);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.code : 'error');
+    }
+  }
+
+  const current = rows.find((row) => row.siteId === run?.currentSiteId);
+  const elapsed =
+    run?.currentSiteStartedAt == null
+      ? 0
+      : Math.max(0, Math.floor((now - new Date(run.currentSiteStartedAt).getTime()) / 1000));
+  const progressLabel =
+    run && current
+      ? t('health.checkingLive', { done: run.done, total: run.total, site: current.name, seconds: elapsed })
+      : t('health.checking', { done: run?.done ?? 0, total: run?.total ?? 0 });
 
   return (
     <div className="stack">
       <div className="row">
         <h1>{t('health.title')}</h1>
-        <button type="button" disabled={isRunning} onClick={checkNow}>
+        <button type="button" disabled={active} onClick={() => void start()}>
           {t('health.checkNow')}
         </button>
+        {run?.cancelable && (run.status === 'queued' || run.status === 'running') && (
+          <button type="button" onClick={() => void cancel()}>
+            {t('health.cancel')}
+          </button>
+        )}
+        {run?.status === 'canceling' && (
+          <button type="button" disabled>
+            {t('health.stopping')}
+          </button>
+        )}
       </div>
-      {error && <p className="error">{error}</p>}
-      {isRunning && run && (
-        <ProgressBar
-          value={run.done}
-          max={run.total}
-          label={t('health.checking', { done: run.done, total: run.total })}
-        />
+      {error && <p className="error">{healthErrorText(t, error)}</p>}
+      {active && run && <ProgressBar live value={run.done} max={run.total} label={progressLabel} />}
+      {summary && !active && (
+        <p className="muted" role="status">
+          {summary.status === 'complete' && t('health.summaryComplete', { total: summary.total })}
+          {summary.status === 'cancelled' && t('health.summaryStopped', { done: summary.done, total: summary.total })}
+          {summary.status === 'error' && t('health.summaryError')}
+        </p>
       )}
       <table className="grid">
         <thead>
@@ -575,28 +677,46 @@ function Health() {
             <th>{t('health.successRate')}</th>
             <th>{t('health.latency')}</th>
             <th>{t('health.lastError')}</th>
+            <th>{t('health.check')}</th>
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => (
-            <tr key={row.siteId}>
-              <td>{row.name}</td>
-              <td>
-                {row.status === 'green'
-                  ? t('health.green')
-                  : row.status === 'red'
-                  ? t('health.red')
-                  : row.status === 'yellow'
-                  ? t('health.yellow')
-                  : row.status === 'unknown'
-                  ? t('health.unknown')
-                  : row.status}
-              </td>
-              <td>{row.successRate == null ? '' : `${Math.round(row.successRate * 100)}%`}</td>
-              <td>{row.latencyMs ?? ''}</td>
-              <td>{row.lastError ?? ''}</td>
-            </tr>
-          ))}
+          {rows.map((row) => {
+            const checking = active && run?.currentSiteId === row.siteId;
+            const inQueue =
+              Boolean(run) &&
+              active &&
+              run!.siteIds.includes(row.siteId) &&
+              row.siteId !== run!.currentSiteId &&
+              (!run!.startedAt || !row.checkedAt || new Date(row.checkedAt).getTime() < new Date(run!.startedAt).getTime());
+            return (
+              <tr key={row.siteId} className={checking ? 'health-active' : undefined}>
+                <td>{row.name}</td>
+                <td>
+                  {checking ? (
+                    <span className="health-checking">
+                      <span className="health-spin" aria-hidden="true" />
+                      {t('health.checkingNow')}
+                      <span className="muted">{t('health.elapsed', { seconds: elapsed })}</span>
+                    </span>
+                  ) : (
+                    <>
+                      {siteStatusLabel(t, row.status)}
+                      {inQueue && <span className="muted health-queue">{t('health.inQueue')}</span>}
+                    </>
+                  )}
+                </td>
+                <td>{row.successRate == null ? '' : `${Math.round(row.successRate * 100)}%`}</td>
+                <td>{row.latencyMs ?? ''}</td>
+                <td>{row.lastError ?? ''}</td>
+                <td>
+                  <button type="button" disabled={active} onClick={() => void start(row.siteId)}>
+                    {t('health.check')}
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
