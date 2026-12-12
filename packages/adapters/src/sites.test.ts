@@ -94,6 +94,40 @@ describe('Rozetka search API', () => {
   });
 });
 
+describe('ek.ua search shell', () => {
+  const shell = '<html><body>Стався збій під час виконання пошуку. Спробуйте повторити пошук</body></html>';
+  const suggestions = `
+    <table>
+      <tr><td><a class="qs-link" href="/ua/PATRIOT-VIPER.htm">
+        <img class="qs-img" src="https://s.ek.ua/jpg_tiny/1.jpg">
+        <span class="qs-str-main">Patriot Viper DDR5</span>
+        <span class="qs-model-price">від 25 495 грн.</span>
+      </a></td></tr>
+    </table>`;
+
+  it('reads the quick-search rows when ek-list.php returns the failure shell', async () => {
+    const fetchImpl = (async () => new Response(suggestions, { status: 200 })) as typeof fetch;
+    const page = await expandSearchPage('https://ek.ua/ek-list.php?search_=patriot', shell, { fetchImpl });
+    const items = extractListings(page, { baseUrl: 'https://ek.ua/' });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      title: 'Patriot Viper DDR5',
+      price: 25495,
+      currency: 'UAH',
+      url: 'https://ek.ua/ua/PATRIOT-VIPER.htm',
+      imageUrl: 'https://s.ek.ua/jpg_tiny/1.jpg',
+    });
+  });
+
+  it('keeps a real result page that already has cards', async () => {
+    const html = '<html><article class="model-short-div">card</article></html>';
+    const fetchImpl = (async () => {
+      throw new Error('should not fetch');
+    }) as typeof fetch;
+    expect(await expandSearchPage('https://ek.ua/ek-list.php?search_=patriot', html, { fetchImpl })).toBe(html);
+  });
+});
+
 describe('shop anti-bot and error pages', () => {
   const challenge = `<script>(function () { const defaultHash = "ef36fcf5a6a4433d7601aef51affb5844e0b23708a88b73883b82047d65c1028";
     let x = 0; document.cookie = "challenge_passed=" + defaultHash + "; max-age=1800; path=/; samesite=Lax"; location.reload(); })();</script>`;

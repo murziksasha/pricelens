@@ -19,7 +19,7 @@
 - `site_config_versions` (site_id, version, config jsonb, created_by, created_at)
 - `site_field_strategies` inside config: field -> ordered list of strategies + sample values
 - `site_health` (site_id, checked_at, status, error)
-- `health_runs` (id, status, total, done, started_at, finished_at, created_at) — background health check runs (queued | running | complete | error)
+- `health_runs` (id, status, total, done, site_ids, current_site_id, current_site_started_at, error, started_at, finished_at, created_at) — background health check runs (queued | running | canceling | cancelled | complete | error). `site_ids` is the snapshot taken when the run is created; the worker iterates that list (FR-REL-006).
 - `telegram_links` (user_id, chat_id, linked_at)
 - `notifications` (id, user_id, type, payload jsonb, read_at, created_at)
 - `template_schedules` (template_id, cron, enabled, notify_rules jsonb, last_run_at)
