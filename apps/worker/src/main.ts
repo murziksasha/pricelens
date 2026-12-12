@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { RequestLayer } from '@pricelens/adapters';
+import { RequestLayer, assertPublicHttpUrl, extractListings, looksBlockedPage } from '@pricelens/adapters';
 import { cronMatches } from '@pricelens/shared';
 import {
   checkSite,
@@ -10,14 +10,20 @@ import {
   parseTelegramCallback,
   readSettings,
   runDueSchedules,
-  runSearch,
   telegramListingMessage,
   dispatchEmailNotifications,
+  drainQueuedSearches,
+  refreshNbuRates,
 } from '@pricelens/pipeline';
-import { capturePage } from './browser';
+import { capturePage, needsChallengeBrowser, readPastChallenge, readRenderedHtml } from './browser';
 
 const prisma = new PrismaClient();
+const guardUrl = async (url: string) => {
+  await assertPublicHttpUrl(url);
+};
+
 const layer = new RequestLayer({
+  urlGuard: guardUrl,
   onPause: async (siteId) => {
     await prisma.site.update({
       where: { id: siteId },
@@ -27,7 +33,40 @@ const layer = new RequestLayer({
   },
 });
 
-async function load(site: { id: string; maxConcurrency: number; minDelayMs: number; pausedUntil: Date | null }, url: string) {
+async function load(
+  site: { id: string; domain?: string; maxConcurrency: number; minDelayMs: number; pausedUntil: Date | null; useBrowser?: boolean },
+  url: string,
+) {
+  if (needsChallengeBrowser(site.domain)) {
+    await guardUrl(url);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const rendered = await readPastChallenge(url);
+        const usable =
+          rendered && !looksBlockedPage(rendered) && extractListings(rendered, { baseUrl: `https://${site.domain ?? ''}/` }).length > 0;
+        if (usable) return rendered;
+        console.error('challenge_browser_unusable', url);
+      } catch (error) {
+        console.error('challenge_browser_failed', error instanceof Error ? error.message : error);
+      }
+    }
+    // Plain HTTP only receives the Turnstile wall, and three of those pause the site.
+    throw new Error('upstream_blocked');
+  }
+  if (site.useBrowser) {
+    await guardUrl(url);
+    try {
+      const rendered = await readRenderedHtml(url);
+      // Use the rendered page only when it really has listings; a block, consent or challenge page
+      // falls through to the HTTP/2 fetch below instead of showing "no listings".
+      const usable =
+        rendered && !looksBlockedPage(rendered) && extractListings(rendered, { baseUrl: `https://${site.domain ?? ''}/` }).length > 0;
+      if (usable) return rendered;
+      console.error('browser_load_unusable', url);
+    } catch (error) {
+      console.error('browser_load_failed', error instanceof Error ? error.message : error);
+    }
+  }
   const result = await layer.getText(
     {
       id: site.id,
@@ -38,6 +77,16 @@ async function load(site: { id: string; maxConcurrency: number; minDelayMs: numb
     url,
   );
   return result.text;
+}
+
+let lastFxRefresh = 0;
+
+/** FR-ADM-002: refresh NBU USD/EUR rates every 6 hours (idempotent upsert). */
+async function maybeRefreshFx() {
+  if (process.env.FX_AUTORUN === '0') return;
+  if (Date.now() - lastFxRefresh < 6 * 3600_000) return;
+  lastFxRefresh = Date.now();
+  await refreshNbuRates(prisma);
 }
 
 let telegramOffset = 0;
@@ -103,6 +152,7 @@ async function shots() {
   for (const shot of queued) {
     await prisma.browserShot.update({ where: { id: shot.id }, data: { status: 'running' } });
     try {
+      await guardUrl(shot.url);
       const captured = await capturePage(shot.url);
       await prisma.browserShot.update({
         where: { id: shot.id },
@@ -117,37 +167,94 @@ async function shots() {
   }
 }
 
+let backupRunning = false;
+
+/**
+ * FR-ADM-004 scheduled backup. Called on every tick: runs when the cron matches or the last auto
+ * backup is older than 24h (laptop was off), but never twice within an hour.
+ */
 async function maybeBackup() {
-  if (process.env.BACKUP_AUTORUN === '0') return;
+  if (process.env.BACKUP_AUTORUN === '0' || backupRunning) return;
   const settings = await readSettings(prisma);
   const dir = process.env.BACKUP_DIR || './backups';
   const files = await listBackups(dir);
   const newest = files.find((file) => file.kind === 'auto');
   const cron = String(settings.backup_cron || '0 3 * * *');
-  const missed = !newest || Date.now() - newest.mtimeMs > 24 * 3600_000;
-  if (missed || cronMatches(cron, new Date())) {
-    try {
-      await createBackup(dir, process.env.DATABASE_URL || '', 'auto', Number(settings.backup_keep ?? 10));
-    } catch (error) {
-      await notifyAdmins(prisma, 'backup_failed', { error: error instanceof Error ? error.message : 'backup_failed' });
-    }
+  const age = newest ? Date.now() - newest.mtimeMs : Infinity;
+  if (age < 60 * 60_000) return;
+  if (age <= 24 * 3600_000 && !cronMatches(cron, new Date())) return;
+  backupRunning = true;
+  try {
+    await createBackup(dir, process.env.DATABASE_URL || '', 'auto', Number(settings.backup_keep ?? 10));
+  } catch (error) {
+    await notifyAdmins(prisma, 'backup_failed', { error: error instanceof Error ? error.message : 'backup_failed' });
+  } finally {
+    backupRunning = false;
   }
 }
 
 async function drain() {
-  const queued = await prisma.search.findMany({ where: { status: 'queued' }, take: 4 });
-  for (const search of queued) {
-    const claim = await prisma.search.updateMany({
-      where: { id: search.id, status: 'queued' },
-      data: { status: 'running' },
-    });
-    if (claim.count !== 1) continue;
-    try {
-      await runSearch(prisma, search.id, { load });
-    } catch (error) {
-      console.error(error);
-      await prisma.search.update({ where: { id: search.id }, data: { status: 'complete' } });
+  await drainQueuedSearches(prisma, load);
+}
+
+async function drainHealth() {
+  const queued = await prisma.healthRun.findFirst({
+    where: { status: 'queued' },
+    orderBy: { createdAt: 'asc' },
+  });
+  if (!queued) return;
+  const claim = await prisma.healthRun.updateMany({
+    where: { id: queued.id, status: 'queued' },
+    data: { status: 'running', startedAt: new Date() },
+  });
+  if (claim.count !== 1) return;
+
+  try {
+    const sites = await prisma.site.findMany({ where: { enabled: true }, orderBy: { name: 'asc' } });
+    for (const site of sites) {
+      try {
+        await checkSite(prisma, site.id, load);
+      } catch (siteErr) {
+        console.error(`checkSite failed for site ${site.id}:`, siteErr);
+      }
+      await prisma.healthRun.update({
+        where: { id: queued.id },
+        data: { done: { increment: 1 } },
+      });
     }
+    await prisma.healthRun.update({
+      where: { id: queued.id },
+      data: { status: 'complete', finishedAt: new Date() },
+    });
+  } catch (error) {
+    console.error('health_run_error', error);
+    await prisma.healthRun.update({
+      where: { id: queued.id },
+      data: { status: 'error', finishedAt: new Date() },
+    });
+  }
+}
+
+async function maybeScheduleHealthRun() {
+  const inProgress = await prisma.healthRun.findFirst({
+    where: { status: { in: ['queued', 'running'] } },
+  });
+  if (inProgress) return;
+
+  const latestComplete = await prisma.healthRun.findFirst({
+    where: { status: 'complete' },
+    orderBy: { finishedAt: 'desc' },
+  });
+  const sixtyMinAgo = new Date(Date.now() - 60 * 60_000);
+  if (!latestComplete || (latestComplete.finishedAt ?? latestComplete.createdAt) < sixtyMinAgo) {
+    const total = await prisma.site.count({ where: { enabled: true } });
+    await prisma.healthRun.create({
+      data: {
+        status: 'queued',
+        total,
+        done: 0,
+      },
+    });
   }
 }
 
@@ -155,28 +262,35 @@ async function main() {
   const loaded = (await import('pg-boss')) as unknown as { default: new (url: string) => any };
   const PgBoss = loaded.default;
   const queue = new PgBoss(process.env.DATABASE_URL || '');
+  // Without a listener, a dropped DB connection (e.g. postgres restarting) is an unhandled 'error'
+  // event that kills the worker. pg-boss reconnects by itself, so just log it.
+  queue.on('error', (error: Error) => console.error('pgboss_error', error.message));
   await queue.start();
   await queue.createQueue('search').catch(() => undefined);
+  await queue.createQueue('health').catch(() => undefined);
   await queue.work('search', async () => {
     await drain();
   });
+  await queue.work('health', async () => {
+    await drainHealth();
+  });
   const tick = async () => {
     await drain();
+    await maybeScheduleHealthRun().catch((error) => console.error(error));
+    await drainHealth().catch((error) => console.error(error));
     await runDueSchedules(prisma, { load: load }).catch((error) => console.error(error));
     await pollTelegram().catch((error) => console.error(error));
     await dispatchEmailNotifications(prisma).catch((error) => console.error(error));
     await shots().catch((error) => console.error(error));
+    await maybeRefreshFx().catch((error) => console.error('fx_refresh_failed', error));
+    await maybeBackup().catch((error) => console.error(error));
   };
-  if (process.env.HEALTH_AUTORUN === '1') {
-    const sites = await prisma.site.findMany({ where: { enabled: true } });
-    for (const site of sites) await checkSite(prisma, site.id, load).catch((error) => console.error(error));
-  }
   await maybeBackup().catch((error) => console.error(error));
   setInterval(() => {
     tick().catch((error) => console.error(error));
   }, 15_000);
   await tick();
-  console.log('worker started');
+  console.log(`worker started (h2 fetch, ${process.env.INLINE_SEARCH === '1' ? 'inline' : 'queue'} mode)`);
 }
 
 if (require.main === module) {

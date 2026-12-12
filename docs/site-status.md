@@ -16,7 +16,7 @@ Offline snapshot tests (`pnpm --filter @pricelens/adapters test`) pass for all 1
 | brain | Brain | `https://brain.com.ua/ukr/search/?q={query}` | no | failed: site_paused (rate limit / anti-bot block) |
 | touch | Touch | `https://touch.com.ua/search/?search={query}` | no | failed: 0 listings extracted |
 | skay | Skay | `https://skay.ua/ua/search/?q={query}` | no | failed: 0 listings extracted |
-| pcshop | PCShop | OpenCart `product/search` | no | failed: site_paused (rate limit / anti-bot block) |
+| pcshop | PCShop | OpenCart `product/search` | yes | pass (2026-12-08): Cloudflare Turnstile blocks HTTP and headless Chromium. Stable Chrome under Xvfb, with Kyiv time and a Ukrainian locale, and with no debugger attached until the challenge title clears, returned 15 priced `a.product-thumb` cards for `kingston`. |
 | fua | F.ua | `https://f.ua/search/?query={query}` | no | failed: 0 listings extracted |
 | proton | Proton-IT | OpenCart `product/search` | no | failed: 0 listings extracted |
 | tex | Tex.ua | `https://tex.ua/search/?query={query}` | no | failed: 0 listings extracted |

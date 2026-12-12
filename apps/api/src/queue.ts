@@ -1,4 +1,4 @@
-import { runSearch } from '@pricelens/pipeline';
+import { drainQueuedSearches } from '@pricelens/pipeline';
 import { getLoader } from './loader';
 import { PrismaService } from './prisma.service';
 
@@ -10,8 +10,10 @@ async function boss() {
       const loaded = (await import('pg-boss')) as unknown as { default: new (url: string) => any };
       const PgBoss = loaded.default;
       const queue = new PgBoss(process.env.DATABASE_URL || '');
+      queue.on('error', (error: Error) => console.error('pgboss_error', error.message));
       await queue.start();
       await queue.createQueue('search').catch(() => undefined);
+      await queue.createQueue('health').catch(() => undefined);
       return queue;
     })();
   }
@@ -28,19 +30,16 @@ export async function publishSearch(searchId: string) {
   }
 }
 
-export async function drainSearches(prisma: PrismaService | import('@prisma/client').PrismaClient) {
-  const queued = await prisma.search.findMany({ where: { status: 'queued' }, take: 4 });
-  for (const search of queued) {
-    const claim = await prisma.search.updateMany({
-      where: { id: search.id, status: 'queued' },
-      data: { status: 'running' },
-    });
-    if (claim.count !== 1) continue;
-    try {
-      await runSearch(prisma as import('@prisma/client').PrismaClient, search.id, { load: getLoader() });
-    } catch (error) {
-      console.error(error);
-      await prisma.search.update({ where: { id: search.id }, data: { status: 'complete' } });
-    }
+export async function publishHealth(runId: string) {
+  try {
+    const queue = await boss();
+    await queue.send('health', { runId });
+  } catch (error) {
+    console.error('queue_send_failed', error);
   }
+}
+
+/** Drains queued searches in-process (used when no worker is running). */
+export async function drainSearches(prisma: PrismaService | import('@prisma/client').PrismaClient) {
+  await drainQueuedSearches(prisma as import('@prisma/client').PrismaClient, getLoader());
 }

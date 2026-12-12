@@ -1,4 +1,7 @@
 export * from './deal';
+export * from './defects';
+export * from './fx';
+export * from './sale-allocation';
 export * from './text';
 export * from './duplicate';
 export * from './specs';

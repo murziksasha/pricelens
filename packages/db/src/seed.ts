@@ -1,12 +1,34 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_SETTINGS, SITE_CATALOG } from '@pricelens/shared';
 import { PrismaClient } from '@prisma/client';
 import { hashPassword } from './password';
+
+function loadEnvFile() {
+  if (typeof process.loadEnvFile !== 'function') return;
+  const candidates = [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(__dirname, '../../../.env'),
+    path.resolve(__dirname, '../../.env'),
+    path.resolve(__dirname, '../.env'),
+  ];
+  for (const file of candidates) {
+    if (fs.existsSync(file)) {
+      try {
+        process.loadEnvFile(file);
+        break;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 
 export async function seed(prisma: PrismaClient, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const login = env.ADMIN_LOGIN || 'admin';
   const password = env.ADMIN_PASSWORD || 'changeme';
   if (env.NODE_ENV === 'production' && password === 'changeme') {
-    throw new Error('refusing default admin password in production');
+    throw new Error('refusing default admin password in production: set ADMIN_PASSWORD in .env to a strong password');
   }
   const passwordHash = await hashPassword(password);
   await prisma.user.upsert({
@@ -77,6 +99,7 @@ export async function seed(prisma: PrismaClient, env: NodeJS.ProcessEnv = proces
 }
 
 async function main() {
+  loadEnvFile();
   const prisma = new PrismaClient();
   try {
     await seed(prisma);

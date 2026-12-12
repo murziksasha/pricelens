@@ -29,9 +29,44 @@ async fn discover_server() -> Result<String, String> {
         .and_then(|result| result)
 }
 
+/// FR-UI-008: open a listing in the system browser. The webview does not open new windows itself,
+/// so links from the results table come here. Only plain http(s) URLs are accepted.
+fn is_listing_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 4096
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    if !is_listing_url(&url) {
+        return Err("invalid_url".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        // rundll32 hands the URL to the default browser without going through cmd.exe parsing.
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", &url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    command.spawn().map(|_| ()).map_err(|err| err.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![discover_server])
+        .invoke_handler(tauri::generate_handler![discover_server, open_external])
         .run(tauri::generate_context!())
         .expect("error while running PriceLens");
 }

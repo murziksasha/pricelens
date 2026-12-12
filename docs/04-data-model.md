@@ -10,8 +10,8 @@
 - `products` (id, normalized_name, category, specs jsonb) — grouped product
 - `product_listings` (product_id, listing_id, match_score, manual)
 - `search_results` (search_id, listing_id, rank)
-- `visits` (user_id, listing_id, visited_at)
-- `listing_marks` (user_id, listing_id, status, note, tags)
+- `visits` (user_id nullable with ON DELETE SET NULL, listing_id, visited_at)
+- `listing_marks` (listing_id, status, tags, updated_by, updated_at) — one shared mark per listing (FR-VIS-005); bulk marks (FR-VIS-007) upsert it per listing
 - `duplicates` (listing_id, original_listing_id, reason)
 - `settings` (key, value jsonb), `audit_log`
 - `user_site_selection` (user_id, site_id, selected) — last checkbox state
@@ -19,18 +19,21 @@
 - `site_config_versions` (site_id, version, config jsonb, created_by, created_at)
 - `site_field_strategies` inside config: field -> ordered list of strategies + sample values
 - `site_health` (site_id, checked_at, status, error)
+- `health_runs` (id, status, total, done, started_at, finished_at, created_at) — background health check runs (queued | running | complete | error)
 - `telegram_links` (user_id, chat_id, linked_at)
 - `notifications` (id, user_id, type, payload jsonb, read_at, created_at)
 - `template_schedules` (template_id, cron, enabled, notify_rules jsonb, last_run_at)
 - `schedule_runs` (id, template_id, started_at, finished_at, new_count, changed_count, errors jsonb)
 - `sites` additional columns: poll_interval_minutes, max_concurrency, paused_until
-- `purchases` (id, listing_id, product_group_id, user_id, price, currency, qty, purchased_at, sale_price, sold_at, note, listing_snapshot jsonb)
+- `purchases` (id, listing_id, product_group_id, user_id nullable with ON DELETE SET NULL, price, currency, qty, purchased_at, sale_price, sold_at, note, listing_snapshot jsonb)
 - `sessions` (id, user_id, token_hash, expires_at) — opaque session tokens, only the hash is stored
-- `listing_notes` (id, listing_id, user_id, body, shared) — private notes stay with the author; statuses stay on `listing_marks` and are shared
+- `listing_notes` (id, listing_id, user_id nullable with ON DELETE SET NULL, body, shared) — private notes stay with the author and are removed on user delete; shared notes, purchases, and visits remain with null user_id; statuses stay on `listing_marks` and are shared
 - `search_site_runs` (search_id, site_id, status, error, result_count, from_cache)
 - `search_cache` (site_id, cache_key, fetched_at, listing_ids) — reused until `poll_interval_minutes` elapses
 - `telegram_codes` (user_id, code, expires_at)
 - `heal_proposals` (site_id, field, diff, status)
 - `browser_shots` (url, status, image_base64, boxes)
+- `saved_folders` (id, user_id ON DELETE CASCADE, name, created_at, updated_at; unique (user_id, name)) — private per-user folders (FR-SAVE, ADR-0007)
+- `saved_links` (id, folder_id ON DELETE CASCADE, listing_id nullable ON DELETE SET NULL, url, snapshot jsonb {title, price, currency, site, url, imageUrl}, added_at; unique (folder_id, url)) — a listing saved into a folder
 - `users` also stores `language` (default `en`) and `theme` (`light` | `dark` | `system`)
 - `sites.key` is the stable adapter id. Physical column names are snake_case.

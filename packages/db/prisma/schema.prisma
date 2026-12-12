@@ -42,6 +42,7 @@ model User {
   selections    UserSiteSelection[]
   telegram      TelegramLink?
   telegramCode  TelegramCode?
+  folders       SavedFolder[]
 
   @@map("users")
 }
@@ -137,6 +138,19 @@ model SiteHealth {
 
   @@index([siteId, checkedAt])
   @@map("site_health")
+}
+
+model HealthRun {
+  id         String    @id @default(uuid()) @db.Uuid
+  status     String    @default("queued")
+  total      Int       @default(0)
+  done       Int       @default(0)
+  startedAt  DateTime? @map("started_at")
+  finishedAt DateTime? @map("finished_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@index([status, createdAt])
+  @@map("health_runs")
 }
 
 model UserSiteSelection {
@@ -256,6 +270,7 @@ model Listing {
   condition   String    @default("unknown")
   description String?
   seller      String?
+  priceUah    Decimal?  @map("price_uah") @db.Decimal(14, 2)
   firstSeenAt DateTime  @default(now()) @map("first_seen_at")
   lastSeenAt  DateTime  @default(now()) @map("last_seen_at")
 
@@ -269,9 +284,12 @@ model Listing {
   dupOrigin Duplicate[]      @relation("dup_original")
   grouped   ProductListing?
   purchases Purchase[]
+  purchaseItems PurchaseItem[]
+  savedLinks    SavedLink[]
 
   @@index([siteId, externalId])
   @@index([title])
+  @@index([priceUah])
   @@map("listings")
 }
 
@@ -298,6 +316,7 @@ model Product {
   manual             Boolean  @default(false)
   listings           ProductListing[]
   purchases          Purchase[]
+  purchaseItems      PurchaseItem[]
 
   @@map("products")
 }
@@ -327,10 +346,10 @@ model SearchResult {
 
 model Visit {
   id        String   @id @default(uuid()) @db.Uuid
-  userId    String   @map("user_id") @db.Uuid
+  userId    String?  @map("user_id") @db.Uuid
   listingId String   @map("listing_id") @db.Uuid
   visitedAt DateTime @default(now()) @map("visited_at")
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
   listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
 
   @@index([listingId, visitedAt])
@@ -352,12 +371,12 @@ model ListingMark {
 model ListingNote {
   id        String   @id @default(uuid()) @db.Uuid
   listingId String   @map("listing_id") @db.Uuid
-  userId    String   @map("user_id") @db.Uuid
+  userId    String?  @map("user_id") @db.Uuid
   body      String
   shared    Boolean  @default(false)
   createdAt DateTime @default(now()) @map("created_at")
   listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([listingId])
   @@map("listing_notes")
@@ -374,27 +393,59 @@ model Duplicate {
   @@map("duplicates")
 }
 
+/// A purchase (one deal with a seller). salePrice is the TOTAL for the whole purchase;
+/// per-position and per-unit sale prices live on PurchaseItem (see packages/shared/src/sale-allocation.ts).
 model Purchase {
   id             String    @id @default(uuid()) @db.Uuid
-  listingId      String?   @map("listing_id") @db.Uuid
-  productGroupId String?   @map("product_group_id") @db.Uuid
-  userId         String    @map("user_id") @db.Uuid
-  price          Decimal   @db.Decimal(14, 2)
+  userId         String?   @map("user_id") @db.Uuid
   currency       String
-  qty            Int       @default(1)
   purchasedAt    DateTime  @map("purchased_at")
   salePrice      Decimal?  @map("sale_price") @db.Decimal(14, 2)
+  salePriceUah   Decimal?  @map("sale_price_uah") @db.Decimal(14, 2)
   soldAt         DateTime? @map("sold_at")
   note           String?
-  listingSnapshot Json     @map("listing_snapshot")
   createdAt      DateTime  @default(now()) @map("created_at")
-  listing        Listing?  @relation(fields: [listingId], references: [id], onDelete: SetNull)
-  product        Product?  @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
-  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user           User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  items          PurchaseItem[]
+
+  /// Legacy single-position columns (before purchase_items). Read-only; drop in a later release.
+  listingId       String?  @map("listing_id") @db.Uuid
+  productGroupId  String?  @map("product_group_id") @db.Uuid
+  price           Decimal? @db.Decimal(14, 2)
+  qty             Int?     @default(1)
+  listingSnapshot Json?    @map("listing_snapshot")
+  listing         Listing? @relation(fields: [listingId], references: [id], onDelete: SetNull)
+  product         Product? @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
 
   @@index([productGroupId])
   @@index([purchasedAt])
+  @@index([soldAt])
   @@map("purchases")
+}
+
+/// One position of a purchase: qty units of one listing/product at unitPrice each.
+model PurchaseItem {
+  id              String   @id @default(uuid()) @db.Uuid
+  purchaseId      String   @map("purchase_id") @db.Uuid
+  listingId       String?  @map("listing_id") @db.Uuid
+  productGroupId  String?  @map("product_group_id") @db.Uuid
+  position        Int      @default(0)
+  qty             Int      @default(1)
+  unitPrice       Decimal  @map("unit_price") @db.Decimal(14, 2)
+  unitPriceUah    Decimal? @map("unit_price_uah") @db.Decimal(14, 2)
+  saleManual      Decimal? @map("sale_manual") @db.Decimal(14, 2)
+  saleTotal       Decimal? @map("sale_total") @db.Decimal(14, 2)
+  saleUnit        Decimal? @map("sale_unit") @db.Decimal(14, 2)
+  saleUnitUah     Decimal? @map("sale_unit_uah") @db.Decimal(14, 2)
+  allocMethod     String?  @map("alloc_method")
+  listingSnapshot Json     @map("listing_snapshot")
+  purchase        Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  listing         Listing? @relation(fields: [listingId], references: [id], onDelete: SetNull)
+  product         Product? @relation(fields: [productGroupId], references: [id], onDelete: SetNull)
+
+  @@index([productGroupId])
+  @@index([purchaseId])
+  @@map("purchase_items")
 }
 
 model Notification {
@@ -474,4 +525,48 @@ model BrowserShot {
   site        Site?    @relation(fields: [siteId], references: [id], onDelete: SetNull)
 
   @@map("browser_shots")
+}
+
+/// Currency -> UAH rates (NBU official, or manual). Used to compare listings priced in USD/EUR.
+model ExchangeRate {
+  id        String   @id @default(uuid()) @db.Uuid
+  currency  String
+  rateToUah Decimal  @map("rate_to_uah") @db.Decimal(14, 6)
+  date      DateTime @db.Date
+  source    String   @default("nbu")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([currency, date, source])
+  @@index([currency, date])
+  @@map("exchange_rates")
+}
+
+/// FR-SAVE-001..006: a user's private folder of saved listings (ADR-0007). Removed with the user.
+model SavedFolder {
+  id        String      @id @default(uuid()) @db.Uuid
+  userId    String      @map("user_id") @db.Uuid
+  name      String
+  createdAt DateTime    @default(now()) @map("created_at")
+  updatedAt DateTime    @updatedAt @map("updated_at")
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  links     SavedLink[]
+
+  @@unique([userId, name])
+  @@map("saved_folders")
+}
+
+/// A listing saved into a folder. The snapshot keeps title/price/site/URL/photo even if the listing row is removed.
+model SavedLink {
+  id        String      @id @default(uuid()) @db.Uuid
+  folderId  String      @map("folder_id") @db.Uuid
+  listingId String?     @map("listing_id") @db.Uuid
+  url       String
+  snapshot  Json
+  addedAt   DateTime    @default(now()) @map("added_at")
+  folder    SavedFolder @relation(fields: [folderId], references: [id], onDelete: Cascade)
+  listing   Listing?    @relation(fields: [listingId], references: [id], onDelete: SetNull)
+
+  @@unique([folderId, url])
+  @@index([listingId])
+  @@map("saved_links")
 }

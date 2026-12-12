@@ -1,7 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { applyFilters, extractListings, googleSiteSearch, type ListingDraft } from '@pricelens/adapters';
+import {
+  applyFilters,
+  expandSearchPage,
+  extractListings,
+  googleSiteSearch,
+  looksBlockedPage,
+  type ListingDraft,
+} from '@pricelens/adapters';
 import type { PrismaClient } from '@pricelens/db';
 import {
+  detectDefects,
   DEFAULT_MIN_MARGIN_UAH,
   DEFAULT_SETTINGS,
   buildSearchUrl,
@@ -11,15 +19,21 @@ import {
   displayGroupName,
   duplicateDecision,
   expectedProfit,
+  expectedSalePrice,
+  weightedMedian,
   extractLaptopSpecs,
   groupKeyFromSpecs,
+  groupKeyPrefix,
   scheduleDue,
   shouldNotify,
   specConfidence,
   specsCompatible,
+  toUah,
   type LaptopSpecs,
+  type Rates,
   type NotifyRules,
 } from '@pricelens/shared';
+import { loadRates } from './fx';
 
 type Db = PrismaClient;
 
@@ -112,7 +126,12 @@ export async function attachGroup(prisma: Db, listingId: string) {
   if (!key || specConfidence(specs) < 0.5) return;
   let product = await prisma.product.findUnique({ where: { groupKey: key } });
   if (!product) {
-    const candidates = await prisma.product.findMany({ take: 300, orderBy: { confidence: 'desc' } });
+    const prefix = groupKeyPrefix(specs)!;
+    const candidates = await prisma.product.findMany({
+      where: { groupKey: { startsWith: prefix } },
+      orderBy: { confidence: 'desc' },
+      take: 50,
+    });
     product =
       candidates.find((candidate) => specsCompatible(specs, candidate.specs as unknown as LaptopSpecs)) ?? null;
   }
@@ -134,19 +153,22 @@ export async function attachGroup(prisma: Db, listingId: string) {
   });
 }
 
-async function rememberDuplicate(prisma: Db, listingId: string, siteId: string, draft: ListingDraft, price: number) {
-  const listing = await prisma.listing.findUnique({ where: { id: listingId } });
-  if (!listing) return;
+/** FR-VIS-003. Prices are compared in UAH so a $400 ad and a 16 400 грн ad can match. */
+async function rememberDuplicate(prisma: Db, listing: ListingRow, siteId: string, draft: ListingDraft, price: number | null) {
+  const listingId = listing.id;
   const sameExternal = draft.externalId
     ? await prisma.listing.findFirst({
         where: { siteId, externalId: draft.externalId, NOT: { id: listingId } },
       })
     : null;
-  const near = await prisma.listing.findMany({
-    where: { NOT: { id: listingId }, price: { gte: price * 0.9, lte: price * 1.1 } },
-    orderBy: { lastSeenAt: 'desc' },
-    take: 20,
-  });
+  const near =
+    price != null && price > 0
+      ? await prisma.listing.findMany({
+          where: { NOT: { id: listingId }, priceUah: { gte: price * 0.9, lte: price * 1.1 } },
+          orderBy: { lastSeenAt: 'desc' },
+          take: 20,
+        })
+      : [];
   const pool = sameExternal ? [sameExternal, ...near] : near;
   for (const other of pool) {
     const decision = duplicateDecision(
@@ -155,7 +177,7 @@ async function rememberDuplicate(prisma: Db, listingId: string, siteId: string, 
         siteId,
         externalId: listing.externalId,
         title: listing.title,
-        price,
+        price: price ?? 0,
         imageHash: listing.imageHash,
       },
       {
@@ -163,7 +185,7 @@ async function rememberDuplicate(prisma: Db, listingId: string, siteId: string, 
         siteId: other.siteId,
         externalId: other.externalId,
         title: other.title,
-        price: num(other.price),
+        price: other.priceUah != null ? num(other.priceUah) : 0,
         imageHash: other.imageHash,
       },
     );
@@ -179,15 +201,27 @@ async function rememberDuplicate(prisma: Db, listingId: string, siteId: string, 
   }
 }
 
-async function upsertDraft(prisma: Db, siteId: string, draft: ListingDraft, fallbackCondition: string) {
+type ListingRow = NonNullable<Awaited<ReturnType<Db['listing']['findUnique']>>>;
+
+async function upsertDraft(
+  prisma: Db,
+  siteId: string,
+  draft: ListingDraft,
+  fallbackCondition: string,
+  rates: Rates,
+  known?: Map<string, ListingRow>,
+) {
   const price = draft.price ?? 0;
   const currency = draft.currency ?? 'UAH';
-  const existing = await prisma.listing.findUnique({ where: { url: draft.url } });
+  const priceUah = toUah(price, currency, rates);
+  // `known` is the page's existing listings, fetched in one query by runSearch.
+  const existing = known ? (known.get(draft.url) ?? null) : await prisma.listing.findUnique({ where: { url: draft.url } });
   const data = {
     siteId,
     title: draft.title,
     price,
     currency,
+    priceUah,
     location: draft.location ?? null,
     postedAt: draft.postedAt ? new Date(draft.postedAt) : null,
     imageUrl: draft.imageUrl ?? null,
@@ -214,17 +248,28 @@ async function upsertDraft(prisma: Db, siteId: string, draft: ListingDraft, fall
   if (!existing || changed) {
     await prisma.listingPrice.create({ data: { listingId: listing.id, price } });
   }
-  await rememberDuplicate(prisma, listing.id, siteId, draft, price);
-  await attachGroup(prisma, listing.id);
+  // An already known listing with the same title, description and price cannot change its duplicate
+  // status or group (duplicate checks are symmetric and run when the other listing arrives).
+  const unchanged =
+    existing && !changed && existing.title === draft.title && (existing.description ?? null) === (draft.description ?? null);
+  if (!unchanged) {
+    await rememberDuplicate(prisma, listing, siteId, draft, priceUah);
+    await attachGroup(prisma, listing.id);
+  }
   return { listing, changed: Boolean(existing && changed), isNew: !existing };
 }
 
-export async function runSearch(prisma: Db, searchId: string, deps: { load: LoadPage; now?: Date }) {
+export async function runSearch(
+  prisma: Db,
+  searchId: string,
+  deps: { load: LoadPage; now?: Date; fetchImpl?: (url: string, init?: RequestInit) => Promise<Response> },
+) {
   const search = await prisma.search.findUnique({ where: { id: searchId } });
   if (!search) throw new Error('search_not_found');
   const filters = (search.filters ?? {}) as SearchFilters;
   const now = deps.now ?? new Date();
   const settings = await readSettings(prisma);
+  const rates = await loadRates(prisma, settings);
   const sites = await prisma.site.findMany({
     where: { id: { in: search.siteIds }, enabled: true },
     orderBy: { priority: 'asc' },
@@ -248,7 +293,7 @@ export async function runSearch(prisma: Db, searchId: string, deps: { load: Load
         const cached = search.refresh
           ? null
           : await prisma.searchCache.findUnique({ where: { siteId_cacheKey: { siteId: site.id, cacheKey: key } } });
-        if (cached && cacheFresh(cached.fetchedAt, now, site.pollIntervalMinutes)) {
+        if (cached && cached.listingIds.length > 0 && cacheFresh(cached.fetchedAt, now, site.pollIntervalMinutes)) {
           await linkResults(prisma, searchId, cached.listingIds);
           await prisma.searchSiteRun.update({
             where: { id: run.id },
@@ -281,22 +326,32 @@ export async function runSearch(prisma: Db, searchId: string, deps: { load: Load
             price_max: site.supportedFilters.includes('price_max') ? filters.priceMax ?? null : null,
             city: site.supportedFilters.includes('city') ? filters.city ?? null : null,
           });
-          const html = await deps.load(site, url);
+          const html = await expandSearchPage(url, await deps.load(site, url), { fetchImpl: deps.fetchImpl });
           drafts = extractListings(html, { baseUrl: `https://${site.domain}/` });
+          // A block page is an error, not "no listings" (and must not be cached as an empty result).
+          if (drafts.length === 0 && looksBlockedPage(html)) throw new Error('upstream_blocked');
         }
         drafts = applyFilters(drafts, filters);
         const ids: string[] = [];
+        const started = Date.now();
+        const known = new Map(
+          (await prisma.listing.findMany({ where: { url: { in: drafts.map((draft) => draft.url) } } })).map((row) => [row.url, row]),
+        );
         for (const draft of drafts) {
           if (draft.price == null) continue;
-          const saved = await upsertDraft(prisma, site.id, draft, site.defaultCondition);
+          const saved = await upsertDraft(prisma, site.id, draft, site.defaultCondition, rates, known);
           ids.push(saved.listing.id);
         }
-        await prisma.searchCache.upsert({
-          where: { siteId_cacheKey: { siteId: site.id, cacheKey: key } },
-          create: { siteId: site.id, cacheKey: key, fetchedAt: now, listingIds: ids },
-          update: { fetchedAt: now, listingIds: ids },
-        });
+        // Only cache non-empty results, so one bad fetch does not show "no listings" for 30 minutes.
+        if (ids.length) {
+          await prisma.searchCache.upsert({
+            where: { siteId_cacheKey: { siteId: site.id, cacheKey: key } },
+            create: { siteId: site.id, cacheKey: key, fetchedAt: now, listingIds: ids },
+            update: { fetchedAt: now, listingIds: ids },
+          });
+        }
         await linkResults(prisma, searchId, ids);
+        if (process.env.PIPELINE_TIMING === '1') console.info(`site ${site.key}: ${ids.length} listings in ${Date.now() - started} ms`);
         await prisma.searchSiteRun.update({
           where: { id: run.id },
           data: { status: 'complete', resultCount: ids.length, finishedAt: new Date() },
@@ -320,15 +375,12 @@ export async function runSearch(prisma: Db, searchId: string, deps: { load: Load
 }
 
 async function linkResults(prisma: Db, searchId: string, listingIds: string[]) {
-  let rank = await prisma.searchResult.count({ where: { searchId } });
-  for (const listingId of listingIds) {
-    rank += 1;
-    await prisma.searchResult.upsert({
-      where: { searchId_listingId: { searchId, listingId } },
-      create: { searchId, listingId, rank },
-      update: {},
-    });
-  }
+  const rank = await prisma.searchResult.count({ where: { searchId } });
+  const unique = [...new Set(listingIds)];
+  await prisma.searchResult.createMany({
+    data: unique.map((listingId, index) => ({ searchId, listingId, rank: rank + index + 1 })),
+    skipDuplicates: true,
+  });
 }
 
 export async function searchProgress(prisma: Db, searchId: string) {
@@ -336,7 +388,8 @@ export async function searchProgress(prisma: Db, searchId: string) {
   const runs = await prisma.searchSiteRun.findMany({ where: { searchId }, include: { site: true } });
   return {
     status: search?.status ?? 'missing',
-    done: search?.status === 'complete',
+    done: search?.status === 'complete' || search?.status === 'failed',
+    failed: search?.status === 'failed',
     runs: runs.map((run) => ({
       siteId: run.siteId,
       siteName: run.site.name,
@@ -360,6 +413,14 @@ export async function searchRows(prisma: Db, searchId: string) {
   const defaultMargin = Number(settings.min_margin_uah ?? DEFAULT_MIN_MARGIN_UAH);
   const costs = Number(settings.cost_delivery ?? 0) + Number(settings.cost_repair ?? 0);
   const since = new Date(Date.now() - 30 * 86_400_000);
+  const rates = await loadRates(prisma, settings);
+  const lookbackDays = Number(settings.sale_lookback_days ?? 180);
+  const minOwnSales = Number(settings.min_own_sales ?? 2);
+  const askingToSaleRatio = Number(settings.asking_to_sale_ratio ?? 1);
+  const useAllocated = settings.own_sales_use_allocated !== false && settings.own_sales_use_allocated !== 'false';
+  const negotiateAfter = Number(settings.negotiate_after_days ?? 21);
+  const uah = (l: { priceUah: unknown; price: unknown; currency: string }): number | null =>
+    l.priceUah != null ? num(l.priceUah) : toUah(num(l.price), l.currency, rates);
   const results = await prisma.searchResult.findMany({
     where: { searchId },
     orderBy: { rank: 'asc' },
@@ -380,37 +441,101 @@ export async function searchRows(prisma: Db, searchId: string) {
     ...new Set(results.map((row) => row.listing.grouped?.productId).filter((id): id is string => Boolean(id))),
   ];
   const members = productIds.length
-    ? await prisma.productListing.findMany({ where: { productId: { in: productIds } }, include: { listing: true } })
+    ? await prisma.productListing.findMany({
+        where: { productId: { in: productIds } },
+        include: { listing: { include: { dupOf: true } } },
+      })
     : [];
   const purchases = productIds.length
-    ? await prisma.purchase.findMany({
+    ? await prisma.purchaseItem.findMany({
         where: { productGroupId: { in: productIds } },
-        orderBy: { purchasedAt: 'desc' },
+        include: { purchase: { select: { purchasedAt: true } } },
+        orderBy: { purchase: { purchasedAt: 'desc' } },
+      })
+    : [];
+  // 1.2a: own realised per-unit sale prices (UAH), each unit counted once.
+  const soldItems = productIds.length
+    ? await prisma.purchaseItem.findMany({
+        where: {
+          productGroupId: { in: productIds },
+          saleUnitUah: { not: null },
+          purchase: { soldAt: { gte: new Date(Date.now() - lookbackDays * 86_400_000) } },
+          ...(useAllocated ? {} : { allocMethod: { in: ['single', 'manual'] } }),
+        },
+        select: { productGroupId: true, qty: true, saleUnitUah: true },
       })
     : [];
   return results.map((row) => {
     const listing = row.listing;
     const product = listing.grouped?.product ?? null;
     const groupMembers = product ? members.filter((member) => member.productId === product.id) : [];
-    const used = groupMembers
-      .filter((member) => member.listing.condition === 'used' && member.listing.lastSeenAt >= since)
-      .map((member) => num(member.listing.price));
-    const fresh = groupMembers.filter((member) => member.listing.condition === 'new').map((member) => num(member.listing.price));
-    const deal = dealScore(num(listing.price), used, { green, yellow });
-    const expected = product?.expectedSalePrice != null ? num(product.expectedSalePrice) : deal.median;
+    // 5.1: defective / "for parts" units are priced separately from working ones.
+    const defects = detectDefects(listing.title, listing.description);
+    const comparable = groupMembers.filter(
+      (member) =>
+        member.listingId !== listing.id &&
+        !member.listing.dupOf &&
+        member.listing.condition === 'used' &&
+        member.listing.lastSeenAt >= since,
+    );
+    const isDefective = (member: (typeof comparable)[number]) => detectDefects(member.listing.title, member.listing.description).length > 0;
+    // Comparable used units only: not this listing, not a repost, recently seen, working.
+    const used = comparable
+      .filter((member) => !isDefective(member))
+      .map((member) => uah(member.listing))
+      .filter((value): value is number => value != null);
+    const parts = comparable
+      .filter(isDefective)
+      .map((member) => uah(member.listing))
+      .filter((value): value is number => value != null);
+    const fresh = groupMembers
+      .filter((member) => member.listing.condition === 'new')
+      .map((member) => uah(member.listing))
+      .filter((value): value is number => value != null);
+    const listingUah = uah(listing);
+    const deal =
+      listingUah == null
+        ? ({ score: null, label: 'insufficient', median: null, samples: used.length } as const)
+        : dealScore(listingUah, defects.length ? parts : used, { green, yellow });
+    const points = product
+      ? soldItems
+          .filter((item) => item.productGroupId === product.id)
+          .map((item) => ({ value: num(item.saleUnitUah), weight: item.qty }))
+      : [];
+    // A defective unit has no reliable resale price from working-unit data.
+    const sale = defects.length
+      ? { value: null, source: 'none' as const, samples: 0 }
+      : expectedSalePrice({
+          manual: product?.expectedSalePrice != null ? num(product.expectedSalePrice) : null,
+          ownMedian: weightedMedian(points),
+          unitsSold: points.reduce((sum, point) => sum + point.weight, 0),
+          askingMedian: deal.median,
+          askingToSaleRatio,
+          minOwnSales,
+        });
+    const expected = sale.value;
     const profit =
-      expected != null
-        ? expectedProfit({ expectedSalePrice: expected, listingPrice: num(listing.price), costs })
+      expected != null && listingUah != null
+        ? expectedProfit({ expectedSalePrice: expected, listingPrice: listingUah, costs })
         : null;
+    const margin = product?.minMargin != null ? num(product.minMargin) : defaultMargin;
+    // 5.5: the most you can pay and still make the target margin after costs.
+    const buyBelow = expected != null ? Math.floor(expected - costs - margin) : null;
     const history = purchases.filter((purchase) => purchase.productGroupId === product?.id);
     const last = history[0];
     const visit = listing.visits[0];
     const previous = listing.prices[1];
+    const priceDropped = Boolean(previous && num(listing.prices[0]?.price) < num(previous.price));
+    // 5.4: days on market, from the site's posting date when known, else when we first saw it.
+    const listedSince = listing.postedAt ?? listing.firstSeenAt;
+    const daysListed = Math.max(0, Math.floor((Date.now() - listedSince.getTime()) / 86_400_000));
+    const negotiable = daysListed >= negotiateAfter;
     return {
       listingId: listing.id,
       title: listing.title,
       price: num(listing.price),
       currency: listing.currency,
+      priceUah: listingUah,
       url: listing.url,
       siteId: listing.siteId,
       siteName: listing.site.name,
@@ -420,23 +545,36 @@ export async function searchRows(prisma: Db, searchId: string) {
       imageUrl: listing.imageUrl,
       specs: listing.specs ?? product?.specs ?? null,
       seller: listing.seller,
-      visited: visit ? { login: visit.user.login, visitedAt: visit.visitedAt.toISOString() } : null,
+      visited: visit ? { login: visit.user?.login ?? null, visitedAt: visit.visitedAt.toISOString() } : null,
       mark: listing.mark?.status ?? null,
       tags: listing.mark?.tags ?? [],
       duplicateOf: listing.dupOf?.originalListingId ?? null,
-      priceDropped: Boolean(previous && num(listing.prices[0]?.price) < num(previous.price)),
+      priceDropped,
+      priceDrop: priceDropped ? num(previous!.price) - num(listing.prices[0]!.price) : null,
+      daysListed,
+      sellerHint: priceDropped && negotiable ? 'motivated' : negotiable ? 'negotiable' : null,
       deal,
       profit,
-      margin: product?.minMargin != null ? num(product.minMargin) : defaultMargin,
+      expectedSale: expected,
+      expectedSource: sale.source,
+      expectedSamples: sale.samples,
+      margin,
+      buyBelow,
       groupId: product?.id ?? null,
       groupName: product?.normalizedName ?? null,
       groupConfidence: product?.confidence ?? null,
       newRange: range(fresh),
       usedRange: range(used),
+      defects,
+      partsRange: range(parts),
       bought: last
-        ? { count: history.length, lastPrice: num(last.price), lastAt: last.purchasedAt.toISOString() }
+        ? {
+            count: history.reduce((sum, item) => sum + item.qty, 0),
+            lastPrice: num(last.unitPrice),
+            lastAt: last.purchase.purchasedAt.toISOString(),
+          }
         : null,
-      priceHint: last ? num(last.price) - num(listing.price) : null,
+      priceHint: last && listingUah != null ? num(last.unitPriceUah ?? last.unitPrice) - listingUah : null,
     };
   });
 }
@@ -457,7 +595,7 @@ export async function checkSite(prisma: Db, siteId: string, load: LoadPage) {
   let error: string | null = null;
   try {
     const url = buildSearchUrl(site.urlTemplate, { query: 'ноутбук', page: 1 });
-    const html = await load(site, url);
+    const html = await expandSearchPage(url, await load(site, url));
     const items = extractListings(html, { baseUrl: `https://${site.domain}/` });
     status = items.length >= 1 ? 'green' : 'yellow';
     if (status !== 'green') error = 'no_results';
@@ -554,6 +692,7 @@ export async function mergeGroups(prisma: Db, targetId: string, sourceId: string
   if (targetId === sourceId) return;
   await prisma.productListing.updateMany({ where: { productId: sourceId }, data: { productId: targetId, manual: true } });
   await prisma.purchase.updateMany({ where: { productGroupId: sourceId }, data: { productGroupId: targetId } });
+  await prisma.purchaseItem.updateMany({ where: { productGroupId: sourceId }, data: { productGroupId: targetId } });
   await prisma.product.update({ where: { id: targetId }, data: { manual: true } });
   await prisma.product.delete({ where: { id: sourceId } });
   await audit(prisma, actorId, 'group.merge', 'product', targetId, { sourceId });
@@ -581,55 +720,3 @@ export async function splitListings(prisma: Db, listingIds: string[], name: stri
   return product;
 }
 
-export async function recordPurchase(
-  prisma: Db,
-  userId: string,
-  input: {
-    listingId: string;
-    price: number;
-    currency: string;
-    qty: number;
-    purchasedAt?: string;
-    note?: string;
-    salePrice?: number | null;
-    soldAt?: string | null;
-  },
-) {
-  const listing = await prisma.listing.findUnique({
-    where: { id: input.listingId },
-    include: { grouped: true, site: true },
-  });
-  if (!listing) throw Object.assign(new Error('not_found'), { code: 'not_found' });
-  const purchase = await prisma.purchase.create({
-    data: {
-      listingId: listing.id,
-      productGroupId: listing.grouped?.productId ?? null,
-      userId,
-      price: input.price,
-      currency: input.currency,
-      qty: input.qty,
-      purchasedAt: input.purchasedAt ? new Date(input.purchasedAt) : new Date(),
-      note: input.note,
-      salePrice: input.salePrice ?? null,
-      soldAt: input.soldAt ? new Date(input.soldAt) : null,
-      listingSnapshot: {
-        title: listing.title,
-        specs: listing.specs,
-        site: listing.site.name,
-        url: listing.url,
-        imageUrl: listing.imageUrl,
-      },
-    },
-  });
-  await prisma.listingMark.upsert({
-    where: { listingId: listing.id },
-    create: { listingId: listing.id, status: 'bought', updatedBy: userId },
-    update: { status: 'bought', updatedBy: userId },
-  });
-  return purchase;
-}
-
-export function realisedMargin(price: number, salePrice: number | null, qty: number): number | null {
-  if (salePrice == null) return null;
-  return (salePrice - price) * qty;
-}

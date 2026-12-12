@@ -28,12 +28,13 @@
 - FR-CMP-007 Export to CSV/XLSX.
 
 ## Visited & duplicates (FR-VIS)
-- FR-VIS-001 Opening a link via the app records a visit (user, time).
+- FR-VIS-001 Opening a link via the app records a visit (user, time). "Via the app" means: clicking the listing title (FR-UI-008), Enter on the current row, the link in the Compare drawer, or a link in a saved folder (FR-SAVE-004). Visits are recorded for plain, Ctrl/Cmd and middle clicks on the title.
 - FR-VIS-002 In later searches visited listings are marked (badge, dimmed) and filterable ("hide visited").
 - FR-VIS-003 Duplicate detection: same URL, same listing ID, or same product re-posted (title trigram, price within 5%, and a hash of the image URL) — marked as duplicate of the original.
 - FR-VIS-004 Manual marks per listing: Interesting, Rejected, Bought, Contacted, with notes and tags.
 - FR-VIS-005 Visits and statuses (Interesting/Rejected/Bought/Contacted) are **shared across the team**; badge shows who and when (e.g. "Opened by Ivan, 26.10"). Notes can be private or shared (per note).
 - FR-VIS-006 Price-change detection on a known listing (badge "price dropped").
+- FR-VIS-007 Bulk actions on selected rows: the results table has a selection checkbox per row plus "Select all" (all rows passing the current filter) and "Clear selection". With one or more rows selected the bulk bar applies **Viewed** (records a visit per listing for the acting user), **Interesting** or **Rejected** (sets the shared mark, FR-VIS-005, on every selected listing) and **Bought** (FR-BUY-007) in one action. A new search clears the selection. The current mark is shown as a badge on the row.
 
 ## Notifications (FR-NTF)
 - FR-NTF-001 Saved search finds new items → in-app notification; optional Telegram/email.
@@ -65,21 +66,22 @@ Built-in adapters/presets shipped in v1: OLX (olx.ua), Prom.ua, Bigl.ua, Hotline
 - FR-TPL-004 Templates are personal by default; an admin can publish a template as shared.
 
 ## Site constructor (FR-CON) — visual, no-code
-- FR-CON-001 Admin opens a "New site" wizard: name, domain, search URL (the wizard detects the query parameter by running a test search, e.g. the user searches "test123" on the site and pastes the result URL).
+- FR-CON-001 Admin opens a "New site" wizard: name, domain, search URL (the wizard detects the query parameter by running a test search, e.g. the user searches "test123" on the site and pastes the result URL). The probe word may sit in a query parameter or in the path (OLX uses `/q-<word>/`). Percent-encoding is decoded before the match, and the matched word is stored as `{query}`. Preview fetches the address with the probe word filled in, not the literal `{query}` placeholder.
 - FR-CON-002 Built-in browser view of the results page. The web client previews HTML fetched by the server and assigns a clicked value to a field. The worker can also capture a Playwright screenshot plus element boxes for the same URL. Each assignment is stored as a ranked strategy, not a single CSS selector.
 - FR-CON-003 Pagination: user clicks "next page" or the wizard detects the page parameter.
 - FR-CON-004 Live preview: extracted results table shown immediately; user confirms or corrects.
 - FR-CON-005 Optional detail-page mapping (specs table, seller, condition) using the same click method.
 - FR-CON-006 **Resilient selectors** (must not break when classes, tags, or ids are renamed). For every field the system stores several strategies and ranks them:
-  1. Structured data first: JSON-LD / schema.org Product/Offer, OpenGraph, microdata, site API JSON.
+  1. Structured data first: JSON-LD / schema.org Product/Offer, OpenGraph, microdata, site API JSON, and embedded listing JSON (`__PRERENDERED_STATE__`, `__NEXT_DATA__`).
   2. Semantic anchors: visible label text near the value (e.g. "Ціна", "₴"), ARIA roles/attributes, data-* attributes.
   3. Content patterns: regex/value type (price = number + currency, URL = href to item page).
   4. Relative structure: position within the repeated result card (detected as repeating sibling block), not absolute paths.
   5. CSS/XPath as last resort only.
   Extraction uses the first strategy that returns a valid typed value; all are kept as fallbacks.
 - FR-CON-007 Self-healing: when extraction fails or values fail validation, the system re-locates the field by stored sample values/text features, proposes an updated mapping, and notifies the admin for one-click approval.
-- FR-CON-008 Health checks: scheduled test query per site; status green/yellow/red; failing sites auto-fall back to Google (ADR-0001).
+- FR-CON-008 Health checks: hourly scheduled background test query run per site (or on demand by admin via queued health runs); status green/yellow/red; failing sites auto-fall back to Google (ADR-0001).
 - FR-CON-009 Site configs are versioned (history, rollback) and exportable/importable as JSON.
+- FR-CON-010 Edit existing site in constructor: admin can select any existing site from a dropdown or via direct link from the Sites list, modify name, domain, or search URL (with probe query token replaced by {query}), and save back an updated config version while preserving existing parse rules.
 
 ## Product grouping rules (FR-GRP)
 - FR-GRP-001 A product group = brand + model + key specs (category-specific; laptops: CPU model, RAM, storage size, GPU). Example: "Dell Latitude 7490 / i7-8650U / 16GB / 512GB".
@@ -107,12 +109,30 @@ Built-in adapters/presets shipped in v1: OLX (olx.ua), Prom.ua, Bigl.ua, Hotline
 - FR-BUY-004 Comparison hint: current listing price vs. your average/last purchase price ("-900 UAH cheaper than your last purchase").
 - FR-BUY-005 Purchases page: filterable list (period, brand, buyer, site), totals, export CSV/XLSX.
 - FR-BUY-006 Purchases are shared across the team and editable by the buyer or an admin; changes audit-logged.
+- FR-BUY-007 Bulk **Bought** (FR-VIS-007) opens a simplified form instead of one quick form per listing: one row per selected listing with unit price (prefilled with the listing price) and quantity (1), plus one optional note. It is saved as **one purchase with one position per listing** (purchase date = today), and every listing gets the Bought mark. A purchase has one currency and at most 20 positions, so a selection with mixed currencies or more than 20 rows is refused with a message; split the selection instead. Sale price and date are entered later on the Purchases page as for any purchase.
+
+## Saved listings (FR-SAVE)
+- FR-SAVE-001 Each user has their own **folders** of saved listings (like bookmark folders). Folders and their contents are **private to the user** (ADR-0007): other users, admins included, do not see them in the UI or the API. Marks and visits stay shared (FR-VIS-005); saving a listing does not change its mark.
+- FR-SAVE-002 Folders can be created, renamed and deleted. Names are trimmed, 1-80 characters, and unique per user ignoring case (`folder_name_taken`). Deleting a folder deletes its saved links only, never listings, marks or purchases.
+- FR-SAVE-003 From the results table the user saves one or many selected rows (FR-VIS-007) into an existing folder or a new one created in the same dialog. A listing already in the folder is skipped (counted as "already there"); the same listing may be in several folders.
+- FR-SAVE-004 A saved link keeps a **snapshot** taken when it was saved: title, price, currency, site name, URL and photo URL. The Saved page lists a folder's links newest first with photo, title (a link, FR-UI-008, that records a visit when the listing still exists), saved price, current price when it changed, site, current shared mark and date saved.
+- FR-SAVE-005 Links can be removed from a folder individually or in bulk (selection checkboxes, select all).
+- FR-SAVE-006 If a listing is deleted (e.g. its site is removed) the saved link stays with its snapshot and URL. Deleting a user deletes their folders (like private notes).
+- FR-SAVE API (session required, every route scoped to the caller; another user's folder answers `404 not_found`):
+  `GET /api/folders` (with link counts) · `POST /api/folders {name}` · `PATCH /api/folders/:id {name}` · `DELETE /api/folders/:id` · `GET /api/folders/:id` (links with snapshots) · `POST /api/folders/:id/links {listingIds[]}` → `{added, skipped}` · `POST /api/folders/:id/links/remove {linkIds[]}` → `{removed}`.
+- FR-VIS-007 API: `POST /api/listings/bulk-visit {listingIds[]}` and `POST /api/listings/bulk-mark {listingIds[], status: interesting|rejected|contacted}` → `{updated}` (at most 500 ids; unknown ids are skipped). Bulk Bought uses `POST /api/purchases` with several items (FR-BUY-007).
 
 ## User interface (FR-UI)
 - FR-UI-001 Languages from v1: **Russian, Ukrainian, English**; switcher in header; choice saved per user; all strings via i18n files (no hard-coded text).
 - FR-UI-002 Light and dark theme, saved per user.
 - FR-UI-003 Main screen: search bar + template picker on top; left panel with site checkboxes/groups and filters; main area = results table grouped by product model.
+  - The table lists every matching row and the page scrolls. Each product group has a header: normalised name, CPU / RAM / storage, and the new and used price ranges in UAH. Listings with no group sit in a final section.
+  - `GET /api/searches/:id` includes `query`, `filters` and `siteIds`. Opening `/?rerun=<id>` loads that search. After a template run the UI navigates there.
+  - Each site checkbox shows `health` from `GET /api/me/sites`: `green`, `yellow`, `red`, `paused` or `unknown`. An active pause wins over the last probe. Selection rules are unchanged (FR-SITE-011).
 - FR-UI-004 Dense, Excel-like table: sortable/filterable columns, column chooser, row badges (visited, duplicate, deal, bought before, price drop), thumbnails on hover.
-- FR-UI-005 Keyboard shortcuts: V visited, I interesting, R reject, B bought, Enter open link, Ctrl+Click open in browser, / focus search.
-- FR-UI-006 Compare drawer: select rows -> side-by-side comparison (FR-CMP-003).
+  - Sort: price ascending (UAH), discount versus the group's minimum new price, days listed (longest first). The discount is shown whenever a new-price range exists, including when the deal score is "insufficient data".
+  - Row filters: hide visited, hide rejected, hide duplicates, plus the text filter. A mark or visit updates the row immediately.
+- FR-UI-005 Keyboard shortcuts on the current row (highlighted; set by clicking a row or with Up/Down): V viewed (records a visit), I interesting, R reject, B bought (quick form, FR-BUY-001), Enter open the listing (FR-UI-008), Space toggle selection of the current row, Esc clear the selection, / focus search. Shortcuts are ignored while typing in a field, while a drawer form is open, and when Ctrl/Cmd/Alt is held (so browser shortcuts such as Ctrl+R keep working). Clicking a row moves keyboard focus to the table so the shortcuts apply to it immediately. Mouse: see FR-UI-006 and FR-UI-008.
+- FR-UI-006 Row selection and Compare drawer: rows are selected with the row checkbox, Space (FR-UI-005), or **Ctrl/Cmd+click anywhere on the row except the title link**; the header checkbox selects or clears all rows passing the filter. The same selection feeds the Compare drawer (side-by-side comparison, FR-CMP-003) and the bulk actions (FR-VIS-007, FR-SAVE-003). Ctrl/Cmd+click on the title is not selection: it is the browser's "open in new tab" (FR-UI-008). The card lists spec fields (brand, model, CPU, RAM, storage, GPU, screen).
 - FR-UI-007 Responsive enough for a tablet browser on the LAN.
+- FR-UI-008 The listing title is a real link to the listing URL. A plain click opens it in a new browser tab; Ctrl/Cmd+click and middle click keep the browser's own new-tab behaviour; each records a visit (FR-VIS-001). In the Windows app the link opens in the system default browser (desktop command `open_external`; only http/https URLs are accepted). The same rules apply to links in the Compare drawer and in saved folders.
