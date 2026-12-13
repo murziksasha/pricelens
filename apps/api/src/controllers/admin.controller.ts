@@ -17,12 +17,14 @@ import {
   audit,
   latestRateInfo,
   createBackup,
+  deleteAllBackups,
   deleteBackup,
   detectQueryParam,
   expandSearchTemplate,
   templateFromResultsUrl,
   healFromHtml,
   listBackups,
+  pruneAuditLog,
   previewListings,
   readBackup,
   readSettings,
@@ -33,7 +35,9 @@ import type { Request, Response } from 'express';
 import { AdminGuard } from '../auth';
 import { getLoader } from '../loader';
 import { assertPublicHttpUrl } from '@pricelens/adapters';
+import { auditRetention, backupPolicy, retentionSettingsInvalid } from '@pricelens/shared';
 import { PrismaService } from '../prisma.service';
+import { requireConfirm } from '../confirm';
 import { userOf } from '../http';
 
 const HEALTH_SITE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -87,8 +91,10 @@ export class AdminController {
 
   @Put('settings')
   async saveSettings(@Req() req: Request, @Body() body: Record<string, unknown>) {
+    if (retentionSettingsInvalid(body)) throw new HttpException({ error: 'invalid_settings' }, 400);
     const current = await readSettings(this.prisma);
     for (const [key, value] of Object.entries(body)) {
+      if (key === 'backup_keep') continue;
       if (value === '***' || key === 'fx_rates') continue;
       const stored =
         key === 'google_api_key' || key === 'telegram_bot_token' || key === 'smtp_password'
@@ -101,8 +107,31 @@ export class AdminController {
   }
 
   @Get('audit')
-  auditLog() {
-    return this.prisma.auditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 200, include: { actor: true } });
+  async auditLog() {
+    const settings = await readSettings(this.prisma);
+    const retention = auditRetention(settings);
+    await pruneAuditLog(this.prisma, retention.keepDays, retention.keepCount);
+    const rows = await this.prisma.auditLog.findMany({
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        createdAt: true,
+        action: true,
+        entity: true,
+        entityId: true,
+        actor: { select: { login: true } },
+      },
+    });
+    return rows;
+  }
+
+  @Post('audit/clear')
+  async clearAudit(@Req() req: Request, @Body() body: { confirm?: boolean }) {
+    requireConfirm(body?.confirm);
+    const removed = await this.prisma.auditLog.count();
+    await this.prisma.auditLog.deleteMany();
+    await audit(this.prisma, userOf(req).id, 'audit.clear', 'audit', null, { removed });
+    return { removed };
   }
 
   @Get('health')
@@ -216,8 +245,18 @@ export class AdminController {
   }
 
   @Get('backups')
-  backups() {
-    return listBackups(process.env.BACKUP_DIR || './backups');
+  async backups() {
+    const settings = await readSettings(this.prisma);
+    const policy = backupPolicy(settings);
+    const files = await listBackups(process.env.BACKUP_DIR || './backups');
+    return {
+      files,
+      totalBytes: files.reduce((sum, file) => sum + file.size, 0),
+      autoDays: policy.autoDays,
+      manualDays: policy.manualDays,
+      floor: policy.floor,
+      safetyKeep: policy.safetyKeep,
+    };
   }
 
   @Post('backups')
@@ -227,10 +266,18 @@ export class AdminController {
       process.env.BACKUP_DIR || './backups',
       process.env.DATABASE_URL || '',
       'manual',
-      Number(settings.backup_keep ?? 10),
+      backupPolicy(settings),
     );
     await audit(this.prisma, userOf(req).id, 'backup.create', 'backup', name);
     return { name };
+  }
+
+  @Post('backups/delete-all')
+  async deleteAll(@Req() req: Request, @Body() body: { confirm?: boolean }) {
+    requireConfirm(body?.confirm);
+    const names = await deleteAllBackups(process.env.BACKUP_DIR || './backups');
+    await audit(this.prisma, userOf(req).id, 'backup.delete_all', 'backup', null, { names });
+    return { names };
   }
 
   @Get('backups/:name')
@@ -249,9 +296,9 @@ export class AdminController {
 
   @Post('backups/:name/restore')
   async restore(@Req() req: Request, @Param('name') name: string, @Body() body: { confirm?: boolean }) {
-    if (!body.confirm) throw new HttpException({ error: 'confirmation_required' }, 400);
+    requireConfirm(body?.confirm);
     const settings = await readSettings(this.prisma);
-    await restoreBackup(process.env.BACKUP_DIR || './backups', process.env.DATABASE_URL || '', name, Number(settings.backup_keep ?? 10));
+    await restoreBackup(process.env.BACKUP_DIR || './backups', process.env.DATABASE_URL || '', name, backupPolicy(settings));
     await audit(this.prisma, userOf(req).id, 'backup.restore', 'backup', name);
     return { ok: true };
   }
@@ -261,7 +308,7 @@ export class AdminController {
     const raw = req.body as Buffer;
     const name = String(req.headers['x-backup-name'] || 'upload.dump');
     const settings = await readSettings(this.prisma);
-    const stored = await saveUploadedBackup(process.env.BACKUP_DIR || './backups', name, raw, Number(settings.backup_keep ?? 10));
+    const stored = await saveUploadedBackup(process.env.BACKUP_DIR || './backups', name, raw, backupPolicy(settings));
     await audit(this.prisma, userOf(req).id, 'backup.upload', 'backup', stored);
     return { name: stored };
   }

@@ -12,6 +12,7 @@ import {
   detectDefects,
   DEFAULT_MIN_MARGIN_UAH,
   DEFAULT_SETTINGS,
+  auditRetention,
   buildSearchUrl,
   cacheFresh,
   cacheKey,
@@ -92,6 +93,32 @@ export async function audit(
       payload: payload === undefined ? undefined : (payload as object),
     },
   });
+  const settings = await readSettings(prisma);
+  const retention = auditRetention(settings);
+  await pruneAuditLog(prisma, retention.keepDays, retention.keepCount);
+}
+
+/** FR-ADM-003 age first, then oldest until the count is at most the cap. Fresh rows stay when under the cap. */
+export function auditIdsToDrop(
+  rows: Array<{ id: string; createdAt: Date }>,
+  keepDays: number,
+  keepCount: number,
+  now = new Date(),
+): string[] {
+  const cutoff = now.getTime() - keepDays * 86_400_000;
+  const aged = rows.filter((row) => row.createdAt.getTime() < cutoff);
+  const agedIds = new Set(aged.map((row) => row.id));
+  const survivors = rows
+    .filter((row) => !agedIds.has(row.id))
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  return [...agedIds, ...survivors.slice(keepCount).map((row) => row.id)];
+}
+
+export async function pruneAuditLog(prisma: Db, keepDays: number, keepCount: number) {
+  const rows = await prisma.auditLog.findMany({ select: { id: true, createdAt: true } });
+  const ids = auditIdsToDrop(rows, keepDays, keepCount);
+  if (ids.length === 0) return;
+  await prisma.auditLog.deleteMany({ where: { id: { in: ids } } });
 }
 
 export async function saveSelection(prisma: Db, userId: string, selectedIds: string[]) {
