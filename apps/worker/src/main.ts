@@ -1,6 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import { RequestLayer, assertPublicHttpUrl, extractListings, looksBlockedPage } from '@pricelens/adapters';
-import { cronMatches } from '@pricelens/shared';
+import { backupPolicy, cronMatches } from '@pricelens/shared';
 import {
   createBackup,
   listBackups,
@@ -185,7 +185,7 @@ async function maybeBackup() {
   if (age <= 24 * 3600_000 && !cronMatches(cron, new Date())) return;
   backupRunning = true;
   try {
-    await createBackup(dir, process.env.DATABASE_URL || '', 'auto', Number(settings.backup_keep ?? 10));
+    await createBackup(dir, process.env.DATABASE_URL || '', 'auto', backupPolicy(settings));
   } catch (error) {
     await notifyAdmins(prisma, 'backup_failed', { error: error instanceof Error ? error.message : 'backup_failed' });
   } finally {

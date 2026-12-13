@@ -313,7 +313,12 @@ export const DEFAULT_SETTINGS = {
   sale_lookback_days: 180,
   min_own_sales: 2,
   own_sales_use_allocated: true,
-  backup_keep: 10,
+  audit_keep_days: 90,
+  audit_keep_count: 500,
+  backup_auto_days: 30,
+  backup_manual_days: 90,
+  backup_floor: 3,
+  backup_safety_keep: 3,
   backup_cron: '0 3 * * *',
   google_api_key: '',
   google_cx: '',
@@ -347,4 +352,55 @@ export function buildSearchUrl(
   url = url.replace(/[&?][^=&?]*=\{\w+\}/g, (match) => (match.startsWith('?') ? '?' : '')).replace(/\{\w+\}/g, '');
   url = url.replace(/[?&]$/, '').replace('?&', '?').replace(/&&+/g, '&');
   return url;
+}
+
+/** FR-ADM-003 / FR-ADM-004 integer knobs. A missing or unreadable stored value uses the default. */
+export const RETENTION_LIMITS = {
+  audit_keep_days: { min: 1, max: 365, fallback: 90 },
+  audit_keep_count: { min: 1, max: 5000, fallback: 500 },
+  backup_auto_days: { min: 1, max: 365, fallback: 30 },
+  backup_manual_days: { min: 1, max: 365, fallback: 90 },
+  backup_floor: { min: 1, max: 30, fallback: 3 },
+  backup_safety_keep: { min: 1, max: 30, fallback: 3 },
+} as const;
+
+export type RetentionKey = keyof typeof RETENTION_LIMITS;
+
+function retentionInteger(value: unknown, min: number, max: number, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) return fallback;
+  return parsed;
+}
+
+export function retentionValue(settings: Record<string, unknown>, key: RetentionKey): number {
+  const limit = RETENTION_LIMITS[key];
+  return retentionInteger(settings[key], limit.min, limit.max, limit.fallback);
+}
+
+/** True when a present knob is blank, not an integer, or outside its range. Absent keys are fine. */
+export function retentionSettingsInvalid(body: Record<string, unknown>): boolean {
+  for (const key of Object.keys(RETENTION_LIMITS) as RetentionKey[]) {
+    if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+    const limit = RETENTION_LIMITS[key];
+    const value = body[key];
+    const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < limit.min || parsed > limit.max) return true;
+  }
+  return false;
+}
+
+export function backupPolicy(settings: Record<string, unknown>) {
+  return {
+    autoDays: retentionValue(settings, 'backup_auto_days'),
+    manualDays: retentionValue(settings, 'backup_manual_days'),
+    floor: retentionValue(settings, 'backup_floor'),
+    safetyKeep: retentionValue(settings, 'backup_safety_keep'),
+  };
+}
+
+export function auditRetention(settings: Record<string, unknown>) {
+  return {
+    keepDays: retentionValue(settings, 'audit_keep_days'),
+    keepCount: retentionValue(settings, 'audit_keep_count'),
+  };
 }

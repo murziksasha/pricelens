@@ -42,11 +42,11 @@
 ## Administration (FR-ADM)
 - FR-ADM-001 User management (see 05).
 - FR-ADM-002 Global settings: search API keys, quotas, default sites, language, currency rates.
-- FR-ADM-003 Audit log of admin actions.
+- FR-ADM-003 Audit log of admin actions. One log (purchases, users, grouping, sites, settings, backups). Rows older than `audit_keep_days` (default 90, range 1–365; 90 days means three months) are removed, then the oldest rows are removed until the count is at most `audit_keep_count` (default 500, range 1–5000). Fresh rows are not deleted just to sit under the cap. Prune runs after a new audit row is written and when the audit page is loaded. Saving settings does not prune. Clear (confirm required) deletes every row, then writes one `audit.clear` row with who, when, and how many rows were removed. Automatic prune writes nothing. The page lists every retained row, newest first, in a window about ten rows tall, with the row count above the table. The list omits `payload`.
 - FR-ADM-004 **Backups** (admin only):
   - Automatic `pg_dump` on schedule (default daily 03:00, configurable) + manual "Backup now".
-  - Rotation: keep the **10 most recent** backups, older ones deleted automatically (count configurable).
-  - Backup list in UI: date, size, type (auto/manual), status.
+  - Rotation uses age plus a floor, not a fixed count of newest files. `auto` files older than `backup_auto_days` (default 30, range 1–365) and `manual` files older than `backup_manual_days` (default 90, range 1–365) may be deleted. Age is the timestamp in the file name. Uploads are stored under a new `manual` name with the current timestamp. `backup_floor` (default 3, range 1–30) counts auto and manual together: expired files are deleted oldest first and deletion stops before the ordinary set would fall below the floor. Files still inside their age are never auto-deleted. A name with no parseable time is not auto-deleted. Names protected for the current pass (the file just created, the dump being restored, the new safety dump) are skipped until a later pass. `backup_safety_keep` (default 3, range 1–30) keeps that many newest safety files by count, with no age limit, and they do not count toward the floor. Saving settings does not delete files. Automatic rotation writes no audit row. An out-of-range value among the six numeric settings rejects the whole settings save.
+  - Backup list in UI: one scroll window about ten rows tall, newest first, every file loaded. Summary shows file count and total size. Type is auto, manual, or safety.
   - Actions: **Restore** (with confirmation; a safety backup is taken first), **Download**, **Delete**, **Upload** a backup file to restore.
   - Backups stored in a Docker volume mapped to a host folder (configurable).
   - Missed schedule (laptop was off) runs at next startup.

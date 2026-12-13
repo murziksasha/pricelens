@@ -1,3 +1,4 @@
+import { retentionSettingsInvalid } from '@pricelens/shared';
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { NavLink, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router-dom';
 import type { Me } from '../App';
@@ -728,6 +729,7 @@ function Settings() {
   const [form, setForm] = useState<Record<string, string>>({});
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [fxRates, setFxRates] = useState<Array<{ currency: string; rate: number; date: string }>>([]);
   function load() {
     api<Record<string, unknown>>('/api/admin/settings').then((data) => {
@@ -747,8 +749,11 @@ function Settings() {
       onSubmit={async (event) => {
         event.preventDefault();
         setSaving(true);
+        setSaved(false);
+        setSettingsError(null);
         const body: Record<string, unknown> = {};
         for (const [key, value] of Object.entries(form)) {
+          if (key === 'backup_keep') continue;
           body[key] = value === '***' || Number.isNaN(Number(value)) || value === '' ? value : Number(value);
           if (
             key.includes('key') ||
@@ -765,10 +770,18 @@ function Settings() {
             body[key] = value;
           if (key === 'email_enabled' || key === 'own_sales_use_allocated') body[key] = value === 'true';
         }
+        if (retentionSettingsInvalid(body)) {
+          setSettingsError(t('settings.invalid'));
+          setSaving(false);
+          return;
+        }
         try {
           await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify(body) });
           setSaved(true);
           load();
+        } catch (err) {
+          if (err instanceof ApiError && err.code === 'invalid_settings') setSettingsError(t('settings.invalid'));
+          else setSettingsError(err instanceof ApiError ? err.code : String(err));
         } finally {
           setSaving(false);
         }
@@ -921,10 +934,45 @@ function Settings() {
         {t('settings.emailEnabled')}
       </label>
       <label className="field">
-        {t('settings.backupKeep')}
+        {t('settings.auditKeepDays')}
         <input
-          value={form.backup_keep || ''}
-          onChange={(event) => setForm({ ...form, backup_keep: event.target.value })}
+          value={form.audit_keep_days || ''}
+          onChange={(event) => setForm({ ...form, audit_keep_days: event.target.value })}
+        />
+      </label>
+      <label className="field">
+        {t('settings.auditKeepCount')}
+        <input
+          value={form.audit_keep_count || ''}
+          onChange={(event) => setForm({ ...form, audit_keep_count: event.target.value })}
+        />
+      </label>
+      <label className="field">
+        {t('settings.backupAutoDays')}
+        <input
+          value={form.backup_auto_days || ''}
+          onChange={(event) => setForm({ ...form, backup_auto_days: event.target.value })}
+        />
+      </label>
+      <label className="field">
+        {t('settings.backupManualDays')}
+        <input
+          value={form.backup_manual_days || ''}
+          onChange={(event) => setForm({ ...form, backup_manual_days: event.target.value })}
+        />
+      </label>
+      <label className="field">
+        {t('settings.backupFloor')}
+        <input
+          value={form.backup_floor || ''}
+          onChange={(event) => setForm({ ...form, backup_floor: event.target.value })}
+        />
+      </label>
+      <label className="field">
+        {t('settings.backupSafetyKeep')}
+        <input
+          value={form.backup_safety_keep || ''}
+          onChange={(event) => setForm({ ...form, backup_safety_keep: event.target.value })}
         />
       </label>
       <label className="field">
@@ -938,6 +986,7 @@ function Settings() {
         {t('common.save')}
       </button>
       {saving && <ProgressBar />}
+      {settingsError && <p className="error">{settingsError}</p>}
       {saved && <p>{t('settings.saved')}</p>}
     </form>
   );
@@ -946,13 +995,45 @@ function Settings() {
 function Backups() {
   const { t } = usePrefs();
   const [rows, setRows] = useState<Array<{ name: string; size: number; kind: string }>>([]);
+  const [totalBytes, setTotalBytes] = useState(0);
+  const [floor, setFloor] = useState(3);
+  const [safetyKeep, setSafetyKeep] = useState(3);
   const [backingUp, setBackingUp] = useState(false);
   const [restoring, setRestoring] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<{ lines: string[]; onConfirm: () => void } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  function load() { api<typeof rows>('/api/admin/backups').then(setRows); }
+  function load() {
+    api<{ files: typeof rows; totalBytes: number; floor: number; safetyKeep: number }>('/api/admin/backups').then((data) => {
+      setRows(data.files);
+      setTotalBytes(data.totalBytes);
+      setFloor(data.floor);
+      setSafetyKeep(data.safetyKeep);
+    });
+  }
   useEffect(load, []);
+
+  function kindLabel(kind: string) {
+    if (kind === 'auto') return t('backups.typeAuto');
+    if (kind === 'safety') return t('backups.typeSafety');
+    return t('backups.typeManual');
+  }
+
+  function askDelete(row: { name: string; kind: string }) {
+    const ordinary = rows.filter((item) => item.kind !== 'safety').length;
+    const safety = rows.filter((item) => item.kind === 'safety').length;
+    const lines = [t('backups.confirmDelete')];
+    if (row.kind === 'safety' && safety - 1 < safetyKeep) lines.push(t('backups.safetyWarning', { keep: safetyKeep }));
+    if (row.kind !== 'safety' && ordinary - 1 < floor) lines.push(t('backups.floorWarning', { floor }));
+    setDialog({
+      lines,
+      onConfirm: () => {
+        setDialog(null);
+        void api(`/api/admin/backups/${row.name}`, { method: 'DELETE' }).then(load);
+      },
+    });
+  }
 
   async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -1022,14 +1103,31 @@ function Backups() {
         >
           {t('backups.restoreFromFile')}
         </button>
+        <button
+          type="button"
+          disabled={rows.length === 0 || Boolean(restoring) || backingUp}
+          onClick={() =>
+            setDialog({
+              lines: [t('backups.deleteAllBody', { count: rows.length, size: totalBytes })],
+              onConfirm: () => {
+                setDialog(null);
+                void api('/api/admin/backups/delete-all', { method: 'POST', body: JSON.stringify({ confirm: true }) }).then(load);
+              },
+            })
+          }
+        >
+          {t('backups.deleteAll')}
+        </button>
       </div>
       {error && <p className="error">{error}</p>}
       {(backingUp || Boolean(restoring)) && <ProgressBar />}
+      <p>{t('backups.summary', { count: rows.length, size: totalBytes })}</p>
       {rows.length === 0 && <p className="muted">{t('backups.empty')}</p>}
+      <div className="scroll-10 stack">
       {rows.map((row) => (
         <article key={row.name} className="row">
           <span>{row.name}</span>
-          <span>{row.kind === 'auto' ? t('backups.typeAuto') : t('backups.typeManual')}</span>
+          <span>{kindLabel(row.kind)}</span>
           <span>{row.size}</span>
           <button
             type="button"
@@ -1053,9 +1151,21 @@ function Backups() {
           >
             {t('backups.restore')}
           </button>
-          <button type="button" onClick={async () => { await api(`/api/admin/backups/${row.name}`, { method: 'DELETE' }); load(); }}>{t('backups.delete')}</button>
+          <button type="button" onClick={() => askDelete(row)}>{t('backups.delete')}</button>
         </article>
       ))}
+      </div>
+      {dialog && (
+        <div className="dialog-backdrop">
+          <div className="dialog stack" role="dialog">
+            {dialog.lines.map((line) => <p key={line}>{line}</p>)}
+            <div className="row">
+              <button type="button" onClick={() => setDialog(null)}>{t('common.cancel')}</button>
+              <button type="button" className="primary" onClick={dialog.onConfirm}>{t('common.confirm')}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1063,18 +1173,56 @@ function Backups() {
 function Audit() {
   const { t } = usePrefs();
   const [rows, setRows] = useState<Array<{ id: string; action: string; entity: string; createdAt: string; actor: { login: string } | null }>>([]);
-  useEffect(() => { api<typeof rows>('/api/admin/audit').then(setRows); }, []);
+  const [confirming, setConfirming] = useState(false);
+  function load() { api<typeof rows>('/api/admin/audit').then(setRows); }
+  useEffect(load, []);
   return (
     <div className="stack">
-      <h1>{t('audit.title')}</h1>
+      <div className="row">
+        <h1>{t('audit.title')}</h1>
+        <button type="button" onClick={() => setConfirming(true)}>{t('audit.clear')}</button>
+      </div>
+      <p>{t('audit.count', { count: rows.length })}</p>
       {rows.length === 0 && <p className="muted">{t('audit.empty')}</p>}
-      <table className="grid">
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.id}><td>{row.createdAt.slice(0, 16)}</td><td>{row.actor?.login}</td><td>{row.action}</td><td>{row.entity}</td></tr>
-          ))}
-        </tbody>
-      </table>
+      <div className="scroll-10">
+        <table className="grid">
+          <thead>
+            <tr>
+              <th>{t('audit.time')}</th>
+              <th>{t('audit.actor')}</th>
+              <th>{t('audit.action')}</th>
+              <th>{t('audit.entity')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id}><td>{row.createdAt.slice(0, 16)}</td><td>{row.actor?.login}</td><td>{row.action}</td><td>{row.entity}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {confirming && (
+        <div className="dialog-backdrop">
+          <div className="dialog stack" role="dialog">
+            <p>{t('audit.clearOnlyLog')}</p>
+            <p>{t('audit.clearCovers')}</p>
+            <p>{t('audit.clearCopies')}</p>
+            <div className="row">
+              <button type="button" onClick={() => setConfirming(false)}>{t('common.cancel')}</button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  setConfirming(false);
+                  void api('/api/admin/audit/clear', { method: 'POST', body: JSON.stringify({ confirm: true }) }).then(load);
+                }}
+              >
+                {t('common.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

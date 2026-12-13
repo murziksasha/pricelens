@@ -38,8 +38,11 @@ The Windows client is a Tauri shell in `apps/desktop`. Install Rust, then run `a
 
 - Automatic backups run on the `backup_cron` schedule (default daily) and whenever the last automatic
   backup is older than 24 hours. Only pg_dump custom-format files (`.dump`) are accepted for upload.
-- Restoring takes a `safety-*.dump` backup first. The 3 newest safety backups are kept separately and
-  never push regular backups out of rotation; the backup being restored is never deleted.
+- Restoring takes a safety dump first. `backup_safety_keep` (default 3) newest safety files are a separate
+  pool and do not count toward `backup_floor`. Ordinary `auto` files older than `backup_auto_days` (default 30)
+  and `manual` files older than `backup_manual_days` (default 90) may be deleted, oldest first, until the
+  ordinary set would drop below `backup_floor` (default 3). The backup being restored and the new safety copy
+  are not deleted in that pass. A `backup_keep` row left in settings is ignored.
 - `pg_dump`/`pg_restore` must be on the API/worker PATH (the Docker images include them).
 
 ## Upgrading to purchase positions (migration `20261028110000_purchase_items`)
