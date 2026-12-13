@@ -4,9 +4,10 @@ export interface ProgressBarProps {
   value?: number;
   max?: number;
   label?: string;
+  live?: boolean;
 }
 
-export function ProgressBar({ value, max, label }: ProgressBarProps) {
+export function ProgressBar({ value, max, label, live }: ProgressBarProps) {
   const { t } = usePrefs();
   const isDeterminate = typeof max === 'number' && max > 0;
   const current = Math.max(0, value ?? 0);
@@ -15,7 +16,11 @@ export function ProgressBar({ value, max, label }: ProgressBarProps) {
 
   return (
     <div className="progress">
-      {displayLabel && <span className="progress-label">{displayLabel}</span>}
+      {displayLabel && (
+        <span className="progress-label" aria-live={live ? 'polite' : undefined}>
+          {displayLabel}
+        </span>
+      )}
       <div
         className="progress-track"
         role="progressbar"

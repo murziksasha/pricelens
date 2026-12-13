@@ -36,6 +36,37 @@ import { assertPublicHttpUrl } from '@pricelens/adapters';
 import { PrismaService } from '../prisma.service';
 import { userOf } from '../http';
 
+const HEALTH_SITE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function presentHealthRun(run: {
+  id: string;
+  status: string;
+  total: number;
+  done: number;
+  startedAt: Date | null;
+  finishedAt: Date | null;
+  createdAt: Date;
+  siteIds: string[];
+  currentSiteId: string | null;
+  currentSiteStartedAt: Date | null;
+  error: string | null;
+}) {
+  return {
+    id: run.id,
+    status: run.status,
+    total: run.total,
+    done: run.done,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+    createdAt: run.createdAt,
+    siteIds: run.siteIds,
+    currentSiteId: run.currentSiteId,
+    currentSiteStartedAt: run.currentSiteStartedAt,
+    error: run.error,
+    cancelable: run.siteIds.length > 1 && (run.status === 'queued' || run.status === 'running'),
+  };
+}
+
 @Controller('admin')
 @UseGuards(AdminGuard)
 export class AdminController {
@@ -86,6 +117,7 @@ export class AdminController {
       return {
         siteId: site.id,
         name: site.name,
+        enabled: site.enabled,
         status: latest?.status ?? 'unknown',
         lastError: latest?.error ?? null,
         latencyMs: latest?.latencyMs ?? null,
@@ -98,54 +130,89 @@ export class AdminController {
     });
     return {
       sites: siteRows,
-      run: latestRun
-        ? {
-            id: latestRun.id,
-            status: latestRun.status,
-            total: latestRun.total,
-            done: latestRun.done,
-            startedAt: latestRun.startedAt,
-            finishedAt: latestRun.finishedAt,
-            createdAt: latestRun.createdAt,
-          }
-        : null,
+      run: latestRun ? presentHealthRun(latestRun) : null,
     };
   }
 
   @Post('health/run')
-  async runHealth() {
+  async runHealth(@Body() body?: { siteId?: unknown }) {
+    // FR-REL-006
+    let only: string | null = null;
+    if (body && body.siteId != null) {
+      if (typeof body.siteId !== 'string' || !HEALTH_SITE_ID.test(body.siteId)) {
+        throw new HttpException({ error: 'not_found' }, 404);
+      }
+      const site = await this.prisma.site.findUnique({ where: { id: body.siteId }, select: { id: true } });
+      if (!site) throw new HttpException({ error: 'not_found' }, 404);
+      only = site.id;
+    }
     const thirtyMinAgo = new Date(Date.now() - 30 * 60_000);
     const inProgress = await this.prisma.healthRun.findFirst({
       where: {
-        status: { in: ['queued', 'running'] },
+        status: { in: ['queued', 'running', 'canceling'] },
         createdAt: { gte: thirtyMinAgo },
       },
       orderBy: { createdAt: 'desc' },
     });
-    if (inProgress) {
-      return {
-        id: inProgress.id,
-        status: inProgress.status,
-        done: inProgress.done,
-        total: inProgress.total,
-      };
-    }
-    const enabledCount = await this.prisma.site.count({ where: { enabled: true } });
+    if (inProgress) return presentHealthRun(inProgress);
+    const siteIds = only
+      ? [only]
+      : (
+          await this.prisma.site.findMany({
+            where: { enabled: true },
+            orderBy: { name: 'asc' },
+            select: { id: true },
+          })
+        ).map((site) => site.id);
+    if (!only && siteIds.length === 0) throw new HttpException({ error: 'no_sites' }, 409);
     const run = await this.prisma.healthRun.create({
       data: {
         status: 'queued',
-        total: enabledCount,
+        total: siteIds.length,
         done: 0,
+        siteIds,
       },
     });
     const { publishHealth } = await import('../queue');
     await publishHealth(run.id);
-    return {
-      id: run.id,
-      status: run.status,
-      done: run.done,
-      total: run.total,
-    };
+    return presentHealthRun(run);
+  }
+
+  @Post('health/cancel')
+  async cancelHealth() {
+    // FR-REL-006
+    const active = await this.prisma.healthRun.findFirst({
+      where: { status: { in: ['queued', 'running', 'canceling'] } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!active) throw new HttpException({ error: 'health_run_not_active' }, 409);
+    if (active.status === 'canceling') return presentHealthRun(active);
+    if (active.siteIds.length <= 1) throw new HttpException({ error: 'health_run_not_cancelable' }, 409);
+    if (active.status === 'queued') {
+      const stopped = await this.prisma.healthRun.updateMany({
+        where: { id: active.id, status: 'queued' },
+        data: {
+          status: 'cancelled',
+          finishedAt: new Date(),
+          currentSiteId: null,
+          currentSiteStartedAt: null,
+        },
+      });
+      if (stopped.count === 0) {
+        await this.prisma.healthRun.updateMany({
+          where: { id: active.id, status: 'running' },
+          data: { status: 'canceling' },
+        });
+      }
+    } else {
+      await this.prisma.healthRun.updateMany({
+        where: { id: active.id, status: 'running' },
+        data: { status: 'canceling' },
+      });
+    }
+    const fresh = await this.prisma.healthRun.findUnique({ where: { id: active.id } });
+    if (!fresh) throw new HttpException({ error: 'health_run_not_active' }, 409);
+    return presentHealthRun(fresh);
   }
 
   @Get('backups')

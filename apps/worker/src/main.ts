@@ -2,7 +2,6 @@ import { PrismaClient } from '@prisma/client';
 import { RequestLayer, assertPublicHttpUrl, extractListings, looksBlockedPage } from '@pricelens/adapters';
 import { cronMatches } from '@pricelens/shared';
 import {
-  checkSite,
   createBackup,
   listBackups,
   notifyAdmins,
@@ -13,6 +12,7 @@ import {
   telegramListingMessage,
   dispatchEmailNotifications,
   drainQueuedSearches,
+  drainHealthRun,
   refreshNbuRates,
 } from '@pricelens/pipeline';
 import { capturePage, needsChallengeBrowser, readPastChallenge, readRenderedHtml } from './browser';
@@ -198,46 +198,13 @@ async function drain() {
 }
 
 async function drainHealth() {
-  const queued = await prisma.healthRun.findFirst({
-    where: { status: 'queued' },
-    orderBy: { createdAt: 'asc' },
-  });
-  if (!queued) return;
-  const claim = await prisma.healthRun.updateMany({
-    where: { id: queued.id, status: 'queued' },
-    data: { status: 'running', startedAt: new Date() },
-  });
-  if (claim.count !== 1) return;
-
-  try {
-    const sites = await prisma.site.findMany({ where: { enabled: true }, orderBy: { name: 'asc' } });
-    for (const site of sites) {
-      try {
-        await checkSite(prisma, site.id, load);
-      } catch (siteErr) {
-        console.error(`checkSite failed for site ${site.id}:`, siteErr);
-      }
-      await prisma.healthRun.update({
-        where: { id: queued.id },
-        data: { done: { increment: 1 } },
-      });
-    }
-    await prisma.healthRun.update({
-      where: { id: queued.id },
-      data: { status: 'complete', finishedAt: new Date() },
-    });
-  } catch (error) {
-    console.error('health_run_error', error);
-    await prisma.healthRun.update({
-      where: { id: queued.id },
-      data: { status: 'error', finishedAt: new Date() },
-    });
-  }
+  // FR-REL-006: the loop lives in the pipeline so the API does not import the worker.
+  await drainHealthRun(prisma, load);
 }
 
 async function maybeScheduleHealthRun() {
   const inProgress = await prisma.healthRun.findFirst({
-    where: { status: { in: ['queued', 'running'] } },
+    where: { status: { in: ['queued', 'running', 'canceling'] } },
   });
   if (inProgress) return;
 
@@ -247,12 +214,17 @@ async function maybeScheduleHealthRun() {
   });
   const sixtyMinAgo = new Date(Date.now() - 60 * 60_000);
   if (!latestComplete || (latestComplete.finishedAt ?? latestComplete.createdAt) < sixtyMinAgo) {
-    const total = await prisma.site.count({ where: { enabled: true } });
+    const sites = await prisma.site.findMany({
+      where: { enabled: true },
+      orderBy: { name: 'asc' },
+      select: { id: true },
+    });
     await prisma.healthRun.create({
       data: {
         status: 'queued',
-        total,
+        total: sites.length,
         done: 0,
+        siteIds: sites.map((site) => site.id),
       },
     });
   }

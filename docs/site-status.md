@@ -9,7 +9,7 @@ Offline snapshot tests (`pnpm --filter @pricelens/adapters test`) pass for all 1
 | bigl | Bigl.ua | `https://bigl.ua/ua/search?search_term={query}` | no | pass |
 | hotline | Hotline | `https://hotline.ua/ua/sr/?q={query}` | no | pass |
 | rozetka | Rozetka | `https://rozetka.com.ua/ua/search/?text={query}` | yes | fail: paused after captcha or rate limit; Chromium got HTTP 403 |
-| ek | EK.ua | `https://ek.ua/ek-list.php?search_={query}` | no | failed: site_paused (rate limit / anti-bot block) |
+| ek | EK.ua | `https://ek.ua/ek-list.php?search_={query}` | no | 2026-12-10: ek-list.php returns the "search failed" shell with no cards. Search falls back to `mui_qs4.php` quick-search rows (title, "from" price, link). |
 | kvshop | KVShop | OpenCart `product/search` | no | pass |
 | itbox | itbox | `https://www.itbox.ua/ua/search/?q={query}` | no | failed: site_paused (rate limit / anti-bot block) |
 | click | Click.ua | `https://click.ua/search/?query={query}` | no | failed: site_paused (rate limit / anti-bot block) |
