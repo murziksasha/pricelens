@@ -11,6 +11,7 @@ import {
   runDueSchedules,
   telegramListingMessage,
   dispatchEmailNotifications,
+  closeStalledHealthRuns,
   drainQueuedSearches,
   drainHealthRun,
   refreshNbuRates,
@@ -198,7 +199,9 @@ async function drain() {
 }
 
 async function drainHealth() {
-  // FR-REL-006: the loop lives in the pipeline so the API does not import the worker.
+  // FR-REL-006: a dead process cannot fire the per-site timer, so close a run that
+  // has not moved for 90s before claiming the next queued snapshot.
+  await closeStalledHealthRuns(prisma);
   await drainHealthRun(prisma, load);
 }
 
@@ -248,6 +251,8 @@ async function main() {
   });
   const tick = async () => {
     await drain();
+    // Close a stalled run before the hourly scheduler looks for an in-progress row.
+    await closeStalledHealthRuns(prisma).catch((error) => console.error(error));
     await maybeScheduleHealthRun().catch((error) => console.error(error));
     await drainHealth().catch((error) => console.error(error));
     await runDueSchedules(prisma, { load: load }).catch((error) => console.error(error));

@@ -13,7 +13,7 @@
 - `visits` (user_id nullable with ON DELETE SET NULL, listing_id, visited_at)
 - `listing_marks` (listing_id, status, tags, updated_by, updated_at) — one shared mark per listing (FR-VIS-005); bulk marks (FR-VIS-007) upsert it per listing
 - `duplicates` (listing_id, original_listing_id, reason)
-- `settings` (key, value jsonb), `audit_log`
+- `settings` (key, value jsonb), `audit_log` (actor, action, entity, entity_id, payload jsonb, created_at). Retention keys: `audit_keep_days` (90), `audit_keep_count` (500), `backup_auto_days` (30), `backup_manual_days` (90), `backup_floor` (3), `backup_safety_keep` (3), `backup_cron`. `backup_keep` is ignored if still stored. Backup files are not rows; they are `pricelens-<stamp>-<auto|manual|safety>.dump` in the backup directory.
 - `user_site_selection` (user_id, site_id, selected) — last checkbox state
 - `search_templates` (id, owner_id, name, query, site_ids int[], filters jsonb, sort, shared, schedule)
 - `site_config_versions` (site_id, version, config jsonb, created_by, created_at)

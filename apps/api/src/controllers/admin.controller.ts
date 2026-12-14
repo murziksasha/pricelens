@@ -23,6 +23,7 @@ import {
   expandSearchTemplate,
   templateFromResultsUrl,
   healFromHtml,
+  healthRunIsStale,
   listBackups,
   pruneAuditLog,
   previewListings,
@@ -183,7 +184,9 @@ export class AdminController {
       },
       orderBy: { createdAt: 'desc' },
     });
-    if (inProgress) return presentHealthRun(inProgress);
+    // A run that is still moving inside 90s is reused. A claimed run with no
+    // progress for longer than that is not, so Check now can queue a fresh one (FR-REL-006).
+    if (inProgress && !healthRunIsStale(inProgress)) return presentHealthRun(inProgress);
     const siteIds = only
       ? [only]
       : (

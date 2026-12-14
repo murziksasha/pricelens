@@ -14,6 +14,8 @@ Saved: select rows and press "Save to folder", then pick a folder or type a new 
 
 Templates save a query and can run on a schedule. Purchases record a price and later a sale. Admins manage users, sites, the constructor, health, settings and backups.
 
+Admin → Settings sets how long the audit log is kept (days and a maximum number of rows) and how backups age out: automatic dumps, manual dumps, a minimum number of ordinary files, and how many safety dumps to keep. Saving those numbers does not delete anything. Admin → Audit lists the log in a short scrolling window and can clear it after a warning: only the log is removed, and a later restore can bring those lines back from a backup file. Admin → Backups lists every file in a short scrolling window with the count and total size. Delete asks every time. Delete all empties the folder, including safety copies, and leaves nothing to restore until the next backup.
+
 The header switches English, Russian and Ukrainian, and light, dark or system theme. The choice is stored on your user.
 
 Colleagues can see and export your searches, visits, marks and purchases; private notes stay yours.
