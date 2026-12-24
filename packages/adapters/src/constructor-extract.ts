@@ -29,8 +29,7 @@ export interface ExtractedListings {
 
 const SELLER_LABELS = ['магазин', 'продавець', 'продавец', 'seller', 'shop', 'store'];
 const PLACE_LABELS = ['місто', 'город', 'локація', 'локация', 'location', 'місце', 'место'];
-const ASSIGN_FIELDS = ['title', 'price', 'url', 'seller', 'image', 'location', 'condition'] as const;
-export type AssignField = (typeof ASSIGN_FIELDS)[number];
+export type AssignField = 'title' | 'price' | 'url' | 'seller' | 'image' | 'location' | 'condition';
 
 function bump(dropped: Record<string, number>, reason: string) {
   dropped[reason] = (dropped[reason] ?? 0) + 1;
@@ -165,7 +164,7 @@ interface PriceRead {
   from: boolean;
 }
 
-function priceFromRaw(raw: string, struck: boolean, profile: ConstructorProfile): PriceRead {
+function priceFromRaw(raw: string, struck: boolean): PriceRead {
   const money = parseMoney(raw) ?? parseMoneyInText(raw);
   return {
     amount: money?.amount ?? null,
@@ -181,15 +180,14 @@ function readStrategy(
   card: cheerio.Cheerio<any>,
   rule: ConstructorFieldRule,
   profile: ConstructorProfile,
-  base: string,
 ): { text: string | null; price: PriceRead | null } {
   for (const strategy of rule.strategies) {
     if (strategy.type === 'structured') {
       const text = readStructured($, card, strategy.path);
-      if (text) return { text, price: priceFromRaw(text, false, profile) };
+      if (text) return { text, price: priceFromRaw(text, false) };
     } else if (strategy.type === 'semantic') {
       const text = valueByLabel($, card, strategy.labels);
-      if (text) return { text, price: priceFromRaw(text, false, profile) };
+      if (text) return { text, price: priceFromRaw(text, false) };
     } else if (strategy.type === 'pattern') {
       if (strategy.kind === 'url') {
         const href = preferredHref($, card, profile);
@@ -211,7 +209,7 @@ function readStrategy(
       } else if (strategy.role === 'price') {
         const raw = card.text().replace(/\s+/g, ' ').trim();
         const money = parseMoneyInText(raw);
-        if (money) return { text: raw, price: priceFromRaw(raw, false, profile) };
+        if (money) return { text: raw, price: priceFromRaw(raw, false) };
       } else if (strategy.role === 'title') {
         const text = (card.find('h1, h2, h3, h4').first().text() || card.find('a').first().text()).replace(/\s+/g, ' ').trim();
         if (text) return { text, price: null };
@@ -242,7 +240,7 @@ function readStrategy(
           struckOnly = true;
           continue;
         }
-        return { text: raw, price: priceFromRaw(raw, false, profile) };
+        return { text: raw, price: priceFromRaw(raw, false) };
       }
       if (struckOnly) return { text: null, price: { amount: null, currency: null, raw: '', struck: true, from: false } };
     }
@@ -280,13 +278,13 @@ function rowFromCard(
   base: string,
 ): { draft: ListingDraft | null; reason: string | null } {
   if (excluded($, card, profile)) return { draft: null, reason: 'exclude' };
-  const titleRead = readStrategy($, card, profile.fields.title, profile, base);
-  const priceRead = readStrategy($, card, profile.fields.price, profile, base);
-  const urlRead = readStrategy($, card, profile.fields.url, profile, base);
-  const sellerRead = profile.fields.seller ? readStrategy($, card, profile.fields.seller, profile, base) : { text: null, price: null };
-  const imageRead = profile.fields.image ? readStrategy($, card, profile.fields.image, profile, base) : { text: null, price: null };
-  const locationRead = profile.fields.location ? readStrategy($, card, profile.fields.location, profile, base) : { text: null, price: null };
-  const conditionRead = profile.fields.condition ? readStrategy($, card, profile.fields.condition, profile, base) : { text: null, price: null };
+  const titleRead = readStrategy($, card, profile.fields.title, profile);
+  const priceRead = readStrategy($, card, profile.fields.price, profile);
+  const urlRead = readStrategy($, card, profile.fields.url, profile);
+  const sellerRead = profile.fields.seller ? readStrategy($, card, profile.fields.seller, profile) : { text: null, price: null };
+  const imageRead = profile.fields.image ? readStrategy($, card, profile.fields.image, profile) : { text: null, price: null };
+  const locationRead = profile.fields.location ? readStrategy($, card, profile.fields.location, profile) : { text: null, price: null };
+  const conditionRead = profile.fields.condition ? readStrategy($, card, profile.fields.condition, profile) : { text: null, price: null };
   const price = priceRead.price;
   if (price?.struck && profile.price.ignoreStruck && (price.amount == null || price.amount <= 0)) {
     return { draft: null, reason: 'struck' };
