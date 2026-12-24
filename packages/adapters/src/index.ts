@@ -4,6 +4,7 @@ export * from './request';
 export * from './h2fetch';
 export * from './url-guard';
 export * from './extract';
+export * from './constructor-extract';
 export * from './site-rules';
 export * from './site-loaders';
 export * from './fixtures';

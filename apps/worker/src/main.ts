@@ -1,6 +1,6 @@
 import { PrismaClient } from '@prisma/client';
-import { RequestLayer, assertPublicHttpUrl, extractListings, looksBlockedPage } from '@pricelens/adapters';
-import { backupPolicy, cronMatches } from '@pricelens/shared';
+import { RequestLayer, assertPublicHttpUrl, listingsForSite, looksBlockedPage } from '@pricelens/adapters';
+import { backupPolicy, constructorProfileFrom, cronMatches, profileRequestHeaders } from '@pricelens/shared';
 import {
   createBackup,
   listBackups,
@@ -34,17 +34,38 @@ const layer = new RequestLayer({
   },
 });
 
+function pageHasListings(html: string, site: { domain?: string; parseRules?: unknown }): boolean {
+  try {
+    return listingsForSite(html, { domain: site.domain ?? '', parseRules: site.parseRules }).items.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function load(
-  site: { id: string; domain?: string; maxConcurrency: number; minDelayMs: number; pausedUntil: Date | null; useBrowser?: boolean },
+  site: {
+    id: string;
+    domain?: string;
+    maxConcurrency: number;
+    minDelayMs: number;
+    pausedUntil: Date | null;
+    useBrowser?: boolean;
+    parseRules?: unknown;
+  },
   url: string,
 ) {
+  const profile = constructorProfileFrom(site.parseRules);
+  const activeBrowser = Boolean(profile?.active && profile.fetch.engine === 'browser');
+  const headers = profile?.active ? profileRequestHeaders(profile) : undefined;
+  const browserWait = activeBrowser
+    ? { selector: profile?.fetch.waitForSelector, waitMs: profile?.fetch.waitMs, headers }
+    : undefined;
   if (needsChallengeBrowser(site.domain)) {
     await guardUrl(url);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const rendered = await readPastChallenge(url);
-        const usable =
-          rendered && !looksBlockedPage(rendered) && extractListings(rendered, { baseUrl: `https://${site.domain ?? ''}/` }).length > 0;
+        const usable = rendered && !looksBlockedPage(rendered) && pageHasListings(rendered, site);
         if (usable) return rendered;
         console.error('challenge_browser_unusable', url);
       } catch (error) {
@@ -54,14 +75,13 @@ async function load(
     // Plain HTTP only receives the Turnstile wall, and three of those pause the site.
     throw new Error('upstream_blocked');
   }
-  if (site.useBrowser) {
+  if (site.useBrowser || activeBrowser) {
     await guardUrl(url);
     try {
-      const rendered = await readRenderedHtml(url);
+      const rendered = await readRenderedHtml(url, browserWait);
       // Use the rendered page only when it really has listings; a block, consent or challenge page
       // falls through to the HTTP/2 fetch below instead of showing "no listings".
-      const usable =
-        rendered && !looksBlockedPage(rendered) && extractListings(rendered, { baseUrl: `https://${site.domain ?? ''}/` }).length > 0;
+      const usable = rendered && !looksBlockedPage(rendered) && pageHasListings(rendered, site);
       if (usable) return rendered;
       console.error('browser_load_unusable', url);
     } catch (error) {
@@ -76,6 +96,7 @@ async function load(
       pausedUntil: site.pausedUntil ? site.pausedUntil.getTime() : null,
     },
     url,
+    headers,
   );
   return result.text;
 }

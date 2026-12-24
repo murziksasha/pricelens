@@ -15,6 +15,8 @@ export interface ListingDraft {
   externalId?: string | null;
   condition?: 'new' | 'used' | 'unknown';
   rawPrice?: string | null;
+  /** FR-CON-013 shop name for an aggregator offer. */
+  seller?: string | null;
 }
 
 export interface ExtractOptions {
@@ -115,7 +117,7 @@ function ownText($: cheerio.CheerioAPI, el: any): string {
     .trim();
 }
 
-function valueByLabel($: cheerio.CheerioAPI, root: cheerio.Cheerio<any>, labels: string[]): string | null {
+export function valueByLabel($: cheerio.CheerioAPI, root: cheerio.Cheerio<any>, labels: string[]): string | null {
   let found: string | null = null;
   root.find('*').each((_, el) => {
     if (found) return;
@@ -133,7 +135,7 @@ function valueByLabel($: cheerio.CheerioAPI, root: cheerio.Cheerio<any>, labels:
   return found;
 }
 
-function findCards($: cheerio.CheerioAPI): any[] {
+export function findCards($: cheerio.CheerioAPI): any[] {
   let best: any[] = [];
   let bestScore = 0;
   $('*').each((_, el) => {
@@ -162,7 +164,7 @@ function findCards($: cheerio.CheerioAPI): any[] {
   return best;
 }
 
-function conditionFrom(text: string): 'new' | 'used' | 'unknown' {
+export function conditionFrom(text: string): 'new' | 'used' | 'unknown' {
   if (/б\/у|вжив|used|second hand/i.test(text)) return 'used';
   if (/новий|новый|\bnew\b/i.test(text)) return 'new';
   return 'unknown';
@@ -414,7 +416,7 @@ export function listingsFromSiteRules(
 }
 
 /** Results prepared by a site loader (e.g. the Rozetka search API, see site-loaders.ts). */
-function listingsFromPrepared(html: string): ListingDraft[] | null {
+export function listingsFromPrepared(html: string): ListingDraft[] | null {
   if (!html.startsWith('{"pricelensListings"')) return null;
   try {
     const parsed = JSON.parse(html) as { pricelensListings?: ListingDraft[] };

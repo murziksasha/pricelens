@@ -84,16 +84,24 @@ export async function readPastChallenge(url: string): Promise<string> {
   }
 }
 
+export interface BrowserWait {
+  selector?: string | null;
+  waitMs?: number;
+  headers?: Record<string, string>;
+}
+
 /** FR-CON-002 / FR-SITE-002: sites flagged useBrowser need the rendered document, not the first byte stream. */
-export async function readRenderedHtml(url: string): Promise<string> {
+export async function readRenderedHtml(url: string, wait?: BrowserWait): Promise<string> {
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    if (wait?.headers && Object.keys(wait.headers).length > 0) await page.setExtraHTTPHeaders(wait.headers);
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
-    await page
-      .waitForSelector('[data-cy="l-card"], [data-testid="ad-price"]', { timeout: 8000 })
-      .catch(() => undefined);
+    const selector = wait?.selector || '[data-cy="l-card"], [data-testid="ad-price"]';
+    const timeout = Math.min(15_000, Math.max(wait?.waitMs || 0, wait?.selector ? 1000 : 8000));
+    await page.waitForSelector(selector, { timeout }).catch(() => undefined);
+    if (wait?.waitMs && wait.waitMs > 0) await new Promise((resolve) => setTimeout(resolve, wait.waitMs));
     return await page.content();
   } finally {
     await browser.close();

@@ -15,7 +15,7 @@ export const defaultLoad: LoadPage = async (site, url) => {
     minDelayMs: site.minDelayMs,
     pausedUntil: site.pausedUntil ? site.pausedUntil.getTime() : null,
   };
-  const result = await layer.getText(budget, url);
+  const result = await layer.getText(budget, url, site.headers);
   return result.text;
 };
 
