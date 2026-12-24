@@ -130,7 +130,7 @@ export class RequestLayer {
     if (next) next();
   }
 
-  async getText(site: SiteBudget, url: string): Promise<FetchTextResult> {
+  async getText(site: SiteBudget, url: string, extra?: Record<string, string>): Promise<FetchTextResult> {
     await this.enter(site);
     try {
       let attempt = 0;
@@ -142,6 +142,11 @@ export class RequestLayer {
           accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7',
           'accept-language': 'uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7',
         };
+        for (const [name, value] of Object.entries(extra ?? {})) {
+          const key = name.toLowerCase();
+          if (key === 'cookie' || key === 'host' || key === 'authorization' || key === 'connection' || key === 'transfer-encoding') continue;
+          headers[key] = value;
+        }
         const cookie = this.cookies.get(new URL(url).host);
         if (cookie) headers.cookie = cookie;
         const guard = this.opts.urlGuard;

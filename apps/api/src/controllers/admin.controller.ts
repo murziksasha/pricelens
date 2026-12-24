@@ -13,7 +13,6 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
-  assignClickedValue,
   audit,
   latestRateInfo,
   createBackup,
@@ -23,9 +22,9 @@ import {
   expandSearchTemplate,
   templateFromResultsUrl,
   healFromHtml,
+  healthRunIsStale,
   listBackups,
   pruneAuditLog,
-  previewListings,
   readBackup,
   readSettings,
   restoreBackup,
@@ -34,13 +33,55 @@ import {
 import type { Request, Response } from 'express';
 import { AdminGuard } from '../auth';
 import { getLoader } from '../loader';
-import { assertPublicHttpUrl } from '@pricelens/adapters';
-import { auditRetention, backupPolicy, retentionSettingsInvalid } from '@pricelens/shared';
+import { assertPublicHttpUrl, assignConstructorField, listingsForSite, looksBlockedPage, type AssignField } from '@pricelens/adapters';
+import { createRequire } from 'node:module';
+import {
+  applyStaticParams,
+  auditRetention,
+  backupPolicy,
+  constructorDraftSchema,
+  constructorProfileFrom,
+  constructorProfileSchema,
+  constructorSaveSchema,
+  profileRequestHeaders,
+  retentionSettingsInvalid,
+  staticParamConflicts,
+  staticParamsFromUrl,
+  type ConstructorProfile,
+} from '@pricelens/shared';
 import { PrismaService } from '../prisma.service';
 import { requireConfirm } from '../confirm';
 import { userOf } from '../http';
 
 const HEALTH_SITE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const nodeRequire = createRequire(__filename);
+
+function profileAudit(profile: ConstructorProfile) {
+  return { rowKind: profile.rowKind, active: profile.active, engine: profile.fetch.engine };
+}
+
+async function openWithBrowser(url: string, profile: ConstructorProfile): Promise<string | null> {
+  let playwright: { chromium: { launch: (opts: { headless: boolean }) => Promise<{ newPage: (opts?: object) => Promise<any>; close: () => Promise<void> }> } };
+  try {
+    playwright = nodeRequire('playwright');
+  } catch {
+    return null;
+  }
+  const browser = await playwright.chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const headers = profileRequestHeaders(profile);
+    if (Object.keys(headers).length) await page.setExtraHTTPHeaders(headers);
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    if (profile.fetch.waitForSelector) {
+      await page.waitForSelector(profile.fetch.waitForSelector, { timeout: Math.min(15_000, Math.max(profile.fetch.waitMs, 1000)) }).catch(() => undefined);
+    }
+    if (profile.fetch.waitMs > 0) await new Promise((resolve) => setTimeout(resolve, profile.fetch.waitMs));
+    return await page.content();
+  } finally {
+    await browser.close();
+  }
+}
 
 function presentHealthRun(run: {
   id: string;
@@ -183,7 +224,9 @@ export class AdminController {
       },
       orderBy: { createdAt: 'desc' },
     });
-    if (inProgress) return presentHealthRun(inProgress);
+    // A run that is still moving inside 90s is reused. A claimed run with no
+    // progress for longer than that is not, so Check now can queue a fresh one (FR-REL-006).
+    if (inProgress && !healthRunIsStale(inProgress)) return presentHealthRun(inProgress);
     const siteIds = only
       ? [only]
       : (
@@ -317,61 +360,290 @@ export class AdminController {
   detect(@Body() body: { url: string; token: string }) {
     const token = body.token || 'test123';
     const found = templateFromResultsUrl(body.url || '', token);
-    return { param: found.param ?? detectQueryParam(body.url || '', token), template: found.template };
+    return {
+      param: found.param ?? detectQueryParam(body.url || '', token),
+      template: found.template,
+      staticParams: staticParamsFromUrl(body.url || '', token),
+    };
   }
 
   @Post('constructor/preview')
-  async preview(@Body() body: { url?: string; html?: string; token?: string }) {
+  async preview(@Body() body: { url?: string; html?: string; token?: string; domain?: string; profile?: unknown }) {
+    const profile = this.parsePreviewProfile(body.profile, body.url || '');
+    return this.previewProfile(body, profile);
+  }
+
+  @Post('constructor/assign')
+  assign(@Body() body: { field?: AssignField; sample?: string; text?: string; selector?: string; html?: string; profile?: unknown }) {
+    const profile = constructorProfileSchema.safeParse(body.profile);
+    if (!profile.success || !body.html || !body.selector || !body.field) throw new HttpException({ error: 'validation_error' }, 400);
+    try {
+      return assignConstructorField({
+        html: body.html,
+        field: body.field,
+        sample: body.sample || body.text || '',
+        selector: body.selector,
+        profile: profile.data,
+      });
+    } catch {
+      throw new HttpException({ error: 'validation_error' }, 400);
+    }
+  }
+
+  @Post('constructor/save')
+  async save(@Req() req: Request, @Body() body: unknown) {
+    const parsed = constructorSaveSchema.safeParse(body);
+    if (!parsed.success) throw new HttpException({ error: 'validation_error' }, 400);
+    const profile: ConstructorProfile = { ...parsed.data.profile, active: false };
+    const parseRules = { constructor: profile };
+    const site = await this.prisma.site.create({
+      data: {
+        key: parsed.data.key || `custom-${Date.now()}`,
+        name: parsed.data.name,
+        domain: parsed.data.domain,
+        mode: 'native',
+        urlTemplate: parsed.data.urlTemplate,
+        parseRules,
+        enabled: true,
+        regionTags: [],
+      },
+    });
+    await this.prisma.siteConfigVersion.create({
+      data: {
+        siteId: site.id,
+        version: 1,
+        config: this.profileConfig(site, profile),
+        createdBy: userOf(req).id,
+      },
+    });
+    await audit(this.prisma, userOf(req).id, 'site.construct', 'site', site.id, profileAudit(profile));
+    return site;
+  }
+
+  @Put('constructor/:siteId/profile')
+  async saveProfile(@Req() req: Request, @Param('siteId') siteId: string, @Body() body: unknown) {
+    const site = await this.prisma.site.findUnique({ where: { id: siteId } });
+    if (!site) throw new HttpException({ error: 'not_found' }, 404);
+    const parsed = constructorDraftSchema.safeParse(body);
+    if (!parsed.success) throw new HttpException({ error: 'validation_error' }, 400);
+    const template = parsed.data.urlTemplate ?? site.urlTemplate;
+    if (!template.includes('{query}')) throw new HttpException({ error: 'validation_error' }, 400);
+    if (staticParamConflicts(template, parsed.data.profile.fetch.staticParams)) {
+      throw new HttpException({ error: 'static_param_conflicts' }, 400);
+    }
+    const profile: ConstructorProfile = { ...parsed.data.profile, active: false };
+    const parseRules = { ...(site.parseRules as object), constructor: profile };
+    const version = await this.nextVersion(site.id, site.currentVersion);
+    const updated = await this.prisma.site.update({
+      where: { id: site.id },
+      data: {
+        name: parsed.data.name ?? site.name,
+        domain: parsed.data.domain ?? site.domain,
+        urlTemplate: template,
+        parseRules,
+        currentVersion: version,
+      },
+    });
+    await this.prisma.siteConfigVersion.create({
+      data: { siteId: site.id, version, config: this.profileConfig(updated, profile), createdBy: userOf(req).id },
+    });
+    await audit(this.prisma, userOf(req).id, 'site.profile', 'site', site.id, profileAudit(profile));
+    return updated;
+  }
+
+  @Post('constructor/:siteId/confirm')
+  async confirm(@Req() req: Request, @Param('siteId') siteId: string, @Body() body: { url?: string; html?: string; token?: string }) {
+    const site = await this.prisma.site.findUnique({ where: { id: siteId } });
+    if (!site) throw new HttpException({ error: 'not_found' }, 404);
+    const stored = constructorProfileFrom(site.parseRules);
+    if (!stored) throw new HttpException({ error: 'validation_error' }, 400);
+    const preview = await this.previewProfile(
+      { url: body.url || site.urlTemplate, html: body.html, token: body.token || 'ноутбук', domain: site.domain },
+      stored,
+    );
+    if (preview.error === 'blocked_url') throw new HttpException({ error: 'blocked_url' }, 400);
+    if (!preview.ready) throw new HttpException({ error: 'preview_not_ready' }, 400);
+    const profile: ConstructorProfile = { ...stored, active: true };
+    const version = await this.nextVersion(site.id, site.currentVersion);
+    const updated = await this.prisma.site.update({
+      where: { id: site.id },
+      data: {
+        parseRules: { ...(site.parseRules as object), constructor: profile },
+        enabled: profile.search.enabled,
+        pollIntervalMinutes: profile.search.pollIntervalMinutes,
+        defaultCondition: profile.search.defaultCondition,
+        useBrowser: profile.fetch.engine === 'browser',
+        currentVersion: version,
+      },
+    });
+    await this.prisma.siteConfigVersion.create({
+      data: { siteId: site.id, version, config: this.profileConfig(updated, profile), createdBy: userOf(req).id },
+    });
+    await audit(this.prisma, userOf(req).id, 'site.profile', 'site', site.id, profileAudit(profile));
+    return { site: updated, ready: true, items: preview.items.length };
+  }
+
+  @Post('constructor/:siteId/rollback')
+  async rollbackProfile(@Req() req: Request, @Param('siteId') siteId: string) {
+    const site = await this.prisma.site.findUnique({ where: { id: siteId } });
+    if (!site) throw new HttpException({ error: 'not_found' }, 404);
+    const versions = await this.prisma.siteConfigVersion.findMany({ where: { siteId }, orderBy: { version: 'desc' }, take: 2 });
+    const previous = versions[1];
+    const version = await this.nextVersion(site.id, site.currentVersion);
+    if (!previous) {
+      const rules = { ...(site.parseRules as Record<string, unknown>) };
+      const current = constructorProfileFrom(rules);
+      if (current) rules['constructor'] = { ...current, active: false };
+      const updated = await this.prisma.site.update({
+        where: { id: site.id },
+        data: { parseRules: rules as object, currentVersion: version },
+      });
+      const profile = constructorProfileFrom(updated.parseRules);
+      await this.prisma.siteConfigVersion.create({
+        data: {
+          siteId: site.id,
+          version,
+          config: (profile ? this.profileConfig(updated, profile) : { parseRules: rules }) as object,
+          createdBy: userOf(req).id,
+        },
+      });
+      await audit(this.prisma, userOf(req).id, 'site.rollback', 'site', site.id, { active: false });
+      return updated;
+    }
+    const config = (previous.config ?? {}) as Record<string, unknown>;
+    const parseRules =
+      config.parseRules && typeof config.parseRules === 'object'
+        ? { ...(config.parseRules as Record<string, unknown>) }
+        : {};
+    const storedProfile = parseRules['constructor'];
+    if (!constructorProfileFrom(parseRules) && storedProfile && typeof storedProfile === 'object') {
+      parseRules['constructor'] = { ...(storedProfile as object), active: false };
+    }
+    const updated = await this.prisma.site.update({
+      where: { id: site.id },
+      data: {
+        name: typeof config.name === 'string' ? config.name : site.name,
+        domain: typeof config.domain === 'string' ? config.domain : site.domain,
+        urlTemplate: typeof config.urlTemplate === 'string' ? config.urlTemplate : site.urlTemplate,
+        enabled: typeof config.enabled === 'boolean' ? config.enabled : site.enabled,
+        pollIntervalMinutes: typeof config.pollIntervalMinutes === 'number' ? config.pollIntervalMinutes : site.pollIntervalMinutes,
+        defaultCondition: typeof config.defaultCondition === 'string' ? config.defaultCondition : site.defaultCondition,
+        useBrowser: typeof config.useBrowser === 'boolean' ? config.useBrowser : site.useBrowser,
+        parseRules: parseRules as object,
+        currentVersion: version,
+      },
+    });
+    await this.prisma.siteConfigVersion.create({
+      data: { siteId: site.id, version, config: previous.config as object, createdBy: userOf(req).id },
+    });
+    await audit(this.prisma, userOf(req).id, 'site.rollback', 'site', site.id, { version: previous.version });
+    return updated;
+  }
+
+  private parsePreviewProfile(raw: unknown, template: string): ConstructorProfile | null {
+    if (raw == null) return null;
+    const parsed = constructorProfileSchema.safeParse(raw);
+    if (!parsed.success) throw new HttpException({ error: 'validation_error' }, 400);
+    if (template && staticParamConflicts(template, parsed.data.fetch.staticParams)) {
+      throw new HttpException({ error: 'static_param_conflicts' }, 400);
+    }
+    return parsed.data;
+  }
+
+  private async previewProfile(
+    body: { url?: string; html?: string; token?: string; domain?: string },
+    profile: ConstructorProfile | null,
+  ) {
     const token = body.token || 'test123';
-    const pageUrl = body.url ? expandSearchTemplate(body.url, token) : '';
+    let pageUrl = body.url ? expandSearchTemplate(body.url, token) : '';
+    if (profile && pageUrl) pageUrl = applyStaticParams(pageUrl, profile.fetch.staticParams);
     let html = body.html ?? '';
     if (!html && pageUrl) {
       try {
         await assertPublicHttpUrl(pageUrl);
       } catch {
-        return { html: '', items: [], url: pageUrl, error: 'blocked_url' };
+        return { html: '', items: [], dropped: {}, ready: false, url: pageUrl, error: 'blocked_url' };
       }
       try {
-        html = await getLoader()({ id: 'preview', key: 'preview', maxConcurrency: 1, minDelayMs: 0, pausedUntil: null }, pageUrl);
+        if (profile?.fetch.engine === 'browser') {
+          const rendered = await openWithBrowser(pageUrl, profile);
+          if (rendered == null) return { html: '', items: [], dropped: {}, ready: false, url: pageUrl, error: 'browser_unavailable' };
+          html = rendered;
+        } else {
+          html = await getLoader()(
+            {
+              id: 'preview',
+              key: 'preview',
+              maxConcurrency: 1,
+              minDelayMs: 0,
+              pausedUntil: null,
+              headers: profile ? profileRequestHeaders(profile) : undefined,
+            },
+            pageUrl,
+          );
+        }
       } catch (error) {
         const code = error instanceof Error ? error.message : 'upstream_error';
-        return { html: '', items: [], url: pageUrl, error: code };
+        return { html: '', items: [], dropped: {}, ready: false, url: pageUrl, error: code };
       }
     }
-    const blocked =
-      html.length > 0 &&
-      /cloudfront|cf-browser-verification|cf-challenge|g-recaptcha|request blocked/i.test(html) &&
-      !html.includes('data-cy="l-card"') &&
-      !html.includes('__PRERENDERED_STATE__');
-    const base = pageUrl || body.url || 'https://preview.local/';
-    const items = previewListings(html, base);
-    return { html, items, url: pageUrl, error: blocked && items.length === 0 ? 'upstream_blocked' : null };
+    let domain = body.domain?.trim() || '';
+    if (!domain) {
+      try {
+        domain = new URL(pageUrl || body.url || 'https://preview.local').hostname;
+      } catch {
+        domain = 'preview.local';
+      }
+    }
+    let extracted: { items: ReturnType<typeof listingsForSite>['items']; dropped: Record<string, number> };
+    try {
+      extracted = profile
+        ? listingsForSite(html, { domain, parseRules: { constructor: profile } }, { forceProfile: true })
+        : listingsForSite(html, { domain });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'profile_invalid';
+      return { html, items: [], dropped: {}, ready: false, url: pageUrl, error: code };
+    }
+    const ready = extracted.items.length >= 5;
+    const blocked = extracted.items.length === 0 && html.length > 0 && looksBlockedPage(html);
+    return {
+      html,
+      items: extracted.items,
+      dropped: extracted.dropped,
+      ready,
+      url: pageUrl,
+      error: blocked ? 'upstream_blocked' : null,
+    };
   }
 
-  @Post('constructor/assign')
-  assign(@Body() body: { field: 'title' | 'price' | 'url' | 'image' | 'location' | 'date' | 'description'; sample: string }) {
-    return assignClickedValue(body.field, body.sample);
+  private profileConfig(
+    site: {
+      name: string;
+      domain: string;
+      urlTemplate: string;
+      enabled: boolean;
+      pollIntervalMinutes: number;
+      defaultCondition: string;
+      useBrowser: boolean;
+      parseRules: unknown;
+    },
+    profile: ConstructorProfile,
+  ) {
+    return {
+      name: site.name,
+      domain: site.domain,
+      urlTemplate: site.urlTemplate,
+      enabled: site.enabled,
+      pollIntervalMinutes: site.pollIntervalMinutes,
+      defaultCondition: site.defaultCondition,
+      useBrowser: site.useBrowser,
+      parseRules: { ...(site.parseRules as object), constructor: profile },
+    };
   }
 
-  @Post('constructor/save')
-  async save(@Req() req: Request, @Body() body: any) {
-    const site = await this.prisma.site.create({
-      data: {
-        key: body.key || `custom-${Date.now()}`,
-        name: body.name,
-        domain: body.domain,
-        mode: 'native',
-        urlTemplate: body.urlTemplate,
-        parseRules: body.parseRules ?? {},
-        enabled: true,
-        regionTags: body.regionTags ?? [],
-      },
-    });
-    await this.prisma.siteConfigVersion.create({
-      data: { siteId: site.id, version: 1, config: body, createdBy: userOf(req).id },
-    });
-    await audit(this.prisma, userOf(req).id, 'site.construct', 'site', site.id);
-    return site;
+  private async nextVersion(siteId: string, current: number) {
+    const max = await this.prisma.siteConfigVersion.aggregate({ where: { siteId }, _max: { version: true } });
+    return Math.max(current, max._max.version ?? 0) + 1;
   }
 
   @Get('constructor/proposals')

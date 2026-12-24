@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   applyFilters,
   expandSearchPage,
-  extractListings,
   googleSiteSearch,
+  listingsForSite,
   looksBlockedPage,
   type ListingDraft,
 } from '@pricelens/adapters';
@@ -13,8 +13,11 @@ import {
   DEFAULT_MIN_MARGIN_UAH,
   DEFAULT_SETTINGS,
   auditRetention,
+  applyStaticParams,
   buildSearchUrl,
   cacheFresh,
+  constructorProfileBroken,
+  constructorProfileFrom,
   cacheKey,
   dealScore,
   displayGroupName,
@@ -47,7 +50,17 @@ export interface SearchFilters {
 }
 
 export interface LoadPage {
-  (site: { id: string; key: string; maxConcurrency: number; minDelayMs: number; pausedUntil: Date | null }, url: string): Promise<string>;
+  (
+    site: {
+      id: string;
+      key: string;
+      maxConcurrency: number;
+      minDelayMs: number;
+      pausedUntil: Date | null;
+      headers?: Record<string, string>;
+    },
+    url: string,
+  ): Promise<string>;
 }
 
 function num(value: unknown): number {
@@ -244,7 +257,6 @@ async function upsertDraft(
   // `known` is the page's existing listings, fetched in one query by runSearch.
   const existing = known ? (known.get(draft.url) ?? null) : await prisma.listing.findUnique({ where: { url: draft.url } });
   const data = {
-    siteId,
     title: draft.title,
     price,
     currency,
@@ -257,17 +269,21 @@ async function upsertDraft(
     description: draft.description ?? null,
     externalId: draft.externalId ?? null,
     lastSeenAt: new Date(),
+    ...(draft.seller ? { seller: draft.seller } : {}),
   };
+  // FR-CON-013: Listing.url is unique. A later site must not take a row another site already stored.
+  if (existing && existing.siteId !== siteId) return { skipped: 'offer_url_taken' as const };
   let listing = existing;
   try {
     listing = existing
       ? await prisma.listing.update({ where: { id: existing.id }, data })
-      : await prisma.listing.create({ data: { ...data, url: draft.url, firstSeenAt: new Date() } });
+      : await prisma.listing.create({ data: { ...data, siteId, url: draft.url, firstSeenAt: new Date() } });
   } catch (error) {
     const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: string }).code) : '';
     if (code !== 'P2002') throw error;
     const winner = await prisma.listing.findUnique({ where: { url: draft.url } });
     if (!winner) throw error;
+    if (winner.siteId !== siteId) return { skipped: 'offer_url_taken' as const };
     listing = await prisma.listing.update({ where: { id: winner.id }, data });
   }
   if (!listing) throw new Error('listing_missing');
@@ -346,20 +362,24 @@ export async function runSearch(
           if (site.mode === 'google_fallback' && google.error) throw new Error(google.error);
         }
         if (!useGoogle || (health?.status === 'red' && drafts.length === 0 && site.mode !== 'google_fallback')) {
-          const url = buildSearchUrl(site.urlTemplate, {
+          let url = buildSearchUrl(site.urlTemplate, {
             query: search.query,
             page: 1,
             price_min: site.supportedFilters.includes('price_min') ? filters.priceMin ?? null : null,
             price_max: site.supportedFilters.includes('price_max') ? filters.priceMax ?? null : null,
             city: site.supportedFilters.includes('city') ? filters.city ?? null : null,
           });
+          const activeProfile = constructorProfileFrom(site.parseRules);
+          if (activeProfile?.active) url = applyStaticParams(url, activeProfile.fetch.staticParams);
+          if (constructorProfileBroken(site.parseRules)) throw new Error('profile_invalid');
           const html = await expandSearchPage(url, await deps.load(site, url), { fetchImpl: deps.fetchImpl });
-          drafts = extractListings(html, { baseUrl: `https://${site.domain}/` });
+          drafts = listingsForSite(html, { domain: site.domain, parseRules: site.parseRules }).items;
           // A block page is an error, not "no listings" (and must not be cached as an empty result).
           if (drafts.length === 0 && looksBlockedPage(html)) throw new Error('upstream_blocked');
         }
         drafts = applyFilters(drafts, filters);
         const ids: string[] = [];
+        let skippedForeign = false;
         const started = Date.now();
         const known = new Map(
           (await prisma.listing.findMany({ where: { url: { in: drafts.map((draft) => draft.url) } } })).map((row) => [row.url, row]),
@@ -367,6 +387,10 @@ export async function runSearch(
         for (const draft of drafts) {
           if (draft.price == null) continue;
           const saved = await upsertDraft(prisma, site.id, draft, site.defaultCondition, rates, known);
+          if ('skipped' in saved) {
+            skippedForeign = true;
+            continue;
+          }
           ids.push(saved.listing.id);
         }
         // Only cache non-empty results, so one bad fetch does not show "no listings" for 30 minutes.
@@ -381,7 +405,12 @@ export async function runSearch(
         if (process.env.PIPELINE_TIMING === '1') console.info(`site ${site.key}: ${ids.length} listings in ${Date.now() - started} ms`);
         await prisma.searchSiteRun.update({
           where: { id: run.id },
-          data: { status: 'complete', resultCount: ids.length, finishedAt: new Date() },
+          data: {
+            status: 'complete',
+            resultCount: ids.length,
+            error: skippedForeign ? 'offer_url_taken' : null,
+            finishedAt: new Date(),
+          },
         });
       } catch (error) {
         const code = error instanceof Error ? error.message : 'site_failed';
@@ -621,9 +650,12 @@ export async function checkSite(prisma: Db, siteId: string, load: LoadPage) {
   let status: 'green' | 'yellow' | 'red' = 'green';
   let error: string | null = null;
   try {
-    const url = buildSearchUrl(site.urlTemplate, { query: 'ноутбук', page: 1 });
+    let url = buildSearchUrl(site.urlTemplate, { query: 'ноутбук', page: 1 });
+    const activeProfile = constructorProfileFrom(site.parseRules);
+    if (activeProfile?.active) url = applyStaticParams(url, activeProfile.fetch.staticParams);
+    if (constructorProfileBroken(site.parseRules)) throw new Error('profile_invalid');
     const html = await expandSearchPage(url, await load(site, url));
-    const items = extractListings(html, { baseUrl: `https://${site.domain}/` });
+    const items = listingsForSite(html, { domain: site.domain, parseRules: site.parseRules }).items;
     status = items.length >= 1 ? 'green' : 'yellow';
     if (status !== 'green') error = 'no_results';
   } catch (err) {

@@ -10,7 +10,7 @@
 
 Postgres, the API, the worker and the web container restart unless stopped. Scheduled searches and the daily 03:00 backup run inside the worker. If the laptop was off, the worker runs a missed schedule once on startup and creates a backup if the newest automatic dump is older than 24 hours.
 
-Backups live in the `backups` volume. Restore from the admin UI always writes a safety dump first and keeps the 10 newest files.
+Backups live in the `backups` volume. Restore from the admin UI always writes a safety dump first. Ordinary dumps rotate by age with a floor; safety dumps are a separate count. See the Backups section below. The audit log prunes by age and row cap when a row is written and when an admin opens the audit page.
 
 ## LAN Discovery
 
@@ -38,11 +38,18 @@ The Windows client is a Tauri shell in `apps/desktop`. Install Rust, then run `a
 
 - Automatic backups run on the `backup_cron` schedule (default daily) and whenever the last automatic
   backup is older than 24 hours. Only pg_dump custom-format files (`.dump`) are accepted for upload.
+  An upload is renamed to a new `manual` file with the current timestamp before it is restored.
 - Restoring takes a safety dump first. `backup_safety_keep` (default 3) newest safety files are a separate
   pool and do not count toward `backup_floor`. Ordinary `auto` files older than `backup_auto_days` (default 30)
   and `manual` files older than `backup_manual_days` (default 90) may be deleted, oldest first, until the
-  ordinary set would drop below `backup_floor` (default 3). The backup being restored and the new safety copy
+  ordinary set would drop below `backup_floor` (default 3). Files still inside their age, and names with no
+  parseable timestamp, are not auto-deleted. The backup being restored and the new safety copy
   are not deleted in that pass. A `backup_keep` row left in settings is ignored.
+- Single delete always asks and is allowed even when it would pass the floor. Delete all removes every dump
+  and leaves nothing to restore until the next backup. Neither action runs when settings are saved.
+- The audit log keeps 90 days and 500 rows unless Settings say otherwise (`audit_keep_days`, `audit_keep_count`).
+  Clear history deletes log rows only and writes one `audit.clear` row. A later restore brings the old log back
+  from the dump.
 - `pg_dump`/`pg_restore` must be on the API/worker PATH (the Docker images include them).
 
 ## Upgrading to purchase positions (migration `20261028110000_purchase_items`)
