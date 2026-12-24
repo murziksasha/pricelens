@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  CONSTRUCTOR_HEADER_NAMES,
   constructorProfileSchema,
   emptyConstructorProfile,
   emptyFieldRule,
@@ -14,6 +15,12 @@ import { ProgressBar } from '../components/ProgressBar';
 
 const ASSIGN_FIELDS = ['title', 'price', 'url', 'seller', 'location', 'condition', 'image'] as const;
 type AssignField = (typeof ASSIGN_FIELDS)[number];
+
+const HEADER_LABEL: Record<(typeof CONSTRUCTOR_HEADER_NAMES)[number], string> = {
+  'Accept-Language': 'constructor.header.acceptLanguage',
+  'User-Agent': 'constructor.header.userAgent',
+  Referer: 'constructor.header.referer',
+};
 
 interface PreviewItem {
   title: string;
@@ -336,9 +343,9 @@ export function ConstructorPanel() {
       ))}
       <div className="row">
         <select value={headerName} onChange={(event) => setHeaderName(event.target.value as typeof headerName)}>
-          <option value="Accept-Language">Accept-Language</option>
-          <option value="User-Agent">User-Agent</option>
-          <option value="Referer">Referer</option>
+          {CONSTRUCTOR_HEADER_NAMES.map((name) => (
+            <option key={name} value={name}>{t(HEADER_LABEL[name])}</option>
+          ))}
         </select>
         <input value={headerValue} placeholder={t('constructor.headerValue')} onChange={(event) => setHeaderValue(event.target.value)} />
         <button
